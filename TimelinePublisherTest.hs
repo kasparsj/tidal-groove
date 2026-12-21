@@ -13,7 +13,10 @@ import qualified System.Directory as D
 import System.FilePath ((</>))
 import System.Posix.Process (getProcessID)
 import System.Posix.Files (setFileMode, createLink, getSymbolicLinkStatus, linkCount)
-import System.Environment (setEnv, getEnv)
+import System.Environment (setEnv, getEnv, lookupEnv)
+import System.IO.Error (catchIOError)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 import System.Posix.Temp (mkdtemp)
 
 check label ok = unless ok (fail label)
@@ -25,6 +28,16 @@ waitFor label predicate = go (80 :: Int)
         go n = do
           ok <- predicate
           unless ok (CC.threadDelay 50000 >> go (n-1))
+
+-- Test-only one-shot barrier at frame evaluation, after the publisher has
+-- chosen its capability epoch. The production frame callback stays pure.
+{-# NOINLINE gateFrame #-}
+gateFrame :: IORef (Maybe (CC.MVar (),CC.MVar ())) -> Time -> Frame -> Frame
+gateFrame gate now frame = unsafePerformIO $ do
+  now `seq` return ()
+  ready <- atomicModifyIORef' gate (\waiting -> (Nothing,waiting))
+  forM_ ready $ \(entered,resume) -> CC.putMVar entered () >> CC.takeMVar resume
+  return frame
 
 main :: IO ()
 main = do
@@ -48,8 +61,9 @@ main = do
       other <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
       initial <- P.identityG stream
       installed <- P.newInstalledG
+      gate <- newIORef Nothing
       let install = P.installTrackedG stream initial installed () (P.installG stream [silence,silence])
-          sample _ _ _ _ = Frame [45,90] False [Row i [(0,3,"Opening"),(3,8,"Middle"),(8,13,"End")] [] [] (0,0,False) "score" | i <- [1,2]]
+          sample _ now _ _ = gateFrame gate now $ Frame [45,90] False [Row i [(0,3,"Opening"),(3,8,"Middle"),(8,13,"End")] [] [] (0,0,False) "score" | i <- [1,2]]
             [("Anchor",0,0)] (replicate 2 [(0,3,0),(3,8,0),(8,13,0)]) descriptor loop
       calls <- newIORef ([] :: [[Int]])
       publisher <- newPublisher
@@ -90,7 +104,7 @@ main = do
             gen raw = case filter (\x -> ':' `elem` x && all (\c -> c==':' || c>='0' && c<='9') x) (wordsByQuote raw) of
               [g] -> g
               _ -> ""
-        check "loaded package report" (drop 1 report `elem` [["tdl-1.10.1-77a62669","tdl-cr-1.10.1-51f917de","controls"],["tdl-1.10.3-8cd927fe","tdl-cr-1.10.2-ae81ecd8","controls"]])
+        check "loaded package report" (drop 1 report `elem` [["tdl-1.10.1-77a62669","tdl-cr-1.10.1-51f917de","link-v1"],["tdl-1.10.3-8cd927fe","tdl-cr-1.10.2-ae81ecd8","link-v1"]])
         writePrivate heart "0"
         writePrivate claim challenge
         waitFor "grant" (D.doesFileExist selection)
@@ -99,6 +113,7 @@ main = do
         let token = grant !! 2
             send g values = writePrivate slot (show (token,g,values :: [Int]))
         check "challenge echo" (grant !! 1 == challenge)
+        check "initial live capability" (drop 4 grant==["controls","0"])
         install
         beat <- CC.forkIO $ forM_ [1..1000 :: Int] $ \n -> do
           writePrivate heart (show n)
@@ -208,15 +223,23 @@ main = do
       waitFor "publisher listener joined" ((==0) <$> extraWorkers)
       putStrLn "PASS first publisher listener joined"
       check "publisher registration removed" . not =<< D.doesDirectoryExist (home </> ".pulsar-tidal-groove" </> pid)
-      -- Metadata-only simulation, never start Link. Mutate the stream record's
-      -- configuration while keeping the existing no-target scheduler.
-      let observe = stream {sConfig=(sConfig stream){cEnableLink=True}}
+      -- Live transitions run only via the explicitly network-denied test invocation.
+      isolated <- lookupEnv "GROOVE_LINK_TEST_ISOLATED"
+      when (isolated==Just "1") $ do
+        streamEnableLink stream
+        flip finally (streamDisableLink stream) $ do
+          liveTest stream installed calls start home pid gate
+      unless (isolated==Just "1") (putStrLn "SKIP live Link transitions: run with network denial and GROOVE_LINK_TEST_ISOLATED=1")
+      putStrLn "PASS Groove publisher, stream proof, duplicate registration, package report, generation, expiry, replay and reconnect"
+
+liveTest stream installed calls start home pid gate = do
+      -- Start with actual Link on, although the boot configuration was off.
       muted <- newPublisher
-      start muted observe observe
+      start muted stream stream
       flip finally (stopPublisher muted) $ do
         let entry = home </> ".pulsar-tidal-groove" </> pid
         report <- words <$> readFile (entry </> "boot")
-        check "Link-disabled controls reported conservatively" (last report=="observe")
+        check "immutable protocol marker" (last report=="link-v1")
         let root = entry </> head report
             challenge = replicate 32 'c'
             private file raw = mask_ $ do
@@ -234,16 +257,109 @@ main = do
         flip finally (CC.killThread beat) $ do
           waitFor "observe grant" (D.doesFileExist (root </> "selection"))
           grant <- words <$> readFile (root </> "selection")
-          check "observe lease" (last grant=="observe")
+          check "observe lease" (drop 4 grant==["observe","0"])
           waitFor "observe sample" (D.doesFileExist (root </> "arrangement.json"))
           raw <- B.unpack <$> B.readFile (root </> "arrangement.json")
-          let gen = head (filter (\x -> ':' `elem` x && all (\c -> c==':' || c>='0' && c<='9') x) (wordsByQuote raw))
-          private (root </> "arrangement-command") (show (grant !! 2,gen,[45,90] :: [Int]))
+          let generation raw = head (filter (\x -> ':' `elem` x && all (\c -> c==':' || c>='0' && c<='9') x) (wordsByQuote raw))
+          let slot = root </> "arrangement-command"
+              framePath = root </> "arrangement.json"
+              selection = root </> "selection"
+              resultPath = root </> "command-result"
+              frameGen = generation . B.unpack <$> B.readFile framePath
+              getGrant = words <$> readFile selection
+              waitGrant epoch permission = waitFor ("grant " ++ permission ++ " " ++ show epoch) $
+                ((== [permission,show epoch]) . drop 4 <$> getGrant)
+              waitFrame epoch = waitFor ("frame epoch " ++ show epoch) $
+                catchIOError ((==show epoch) . takeWhile (/=':') <$> frameGen) (const (return False))
+              submit g values expected = do
+                -- Ensure a fresh result, correlated to the submitted generation.
+                exists <- D.doesFileExist resultPath
+                when exists (D.removeFile resultPath)
+                private slot (show (grant !! 2,g,values :: [Int]))
+                waitFor "command result" (D.doesFileExist resultPath)
+                result <- words <$> readFile resultPath
+                check "command generation/status" (result !! 1==g && last result==expected)
+              noCallbacks = check "observe/stale command no callbacks" . (==[[45,90],[],[40,50]]) =<< readIORef calls
+          private slot (show (grant !! 2,generation raw,[45,90] :: [Int]))
           waitFor "observe command rejected" (D.doesFileExist (root </> "command-result"))
           result <- words <$> readFile (root </> "command-result")
           check "observe command no effect" (last result=="rejected")
-          check "observe no new callbacks" . (==[[45,90],[],[40,50]]) =<< readIORef calls
-      putStrLn "PASS Groove publisher, stream proof, duplicate registration, package report, generation, expiry, replay and reconnect"
+          noCallbacks
+          streamDisableLink stream
+          waitGrant 1 "controls"
+          waitFrame 1
+          oldGeneration <- frameGen
+          -- Hold the tracker across the entire off/on/off round trip, with
+          -- a pending XY command. Listener must advance epochs independently.
+          CC.withMVar installed $ \_ -> do
+            private slot (show (grant !! 2,oldGeneration,[10,20] :: [Int]))
+            streamEnableLink stream
+            waitGrant 2 "observe"
+            streamDisableLink stream
+            waitGrant 3 "controls"
+          waitFrame 3
+          waitFor "pending command consumed" (not <$> D.doesFileExist slot)
+          noCallbacks
+          submit oldGeneration [] "rejected"
+          submit oldGeneration [5] "rejected"
+          noCallbacks
+          latest <- frameGen
+          -- A claimed command can wait inside guardedEditG on the state
+          -- lock. Recheck capability after that wait, not merely at intake.
+          CC.withMVar (sStateMV stream) $ \_ -> do
+            exists <- D.doesFileExist resultPath
+            when exists (D.removeFile resultPath)
+            private slot (show (grant !! 2,latest,[70,80] :: [Int]))
+            waitFor "pending claimed before state lock" (not <$> D.doesFileExist slot)
+            streamEnableLink stream
+            waitGrant 4 "observe"
+          waitFor "claimed command receives result" (D.doesFileExist resultPath)
+          claimed <- words <$> readFile resultPath
+          check "guarded dispatch rejects changed capability" (claimed !! 1==latest && last claimed=="rejected")
+          noCallbacks
+          waitFrame 4
+          observeGeneration <- frameGen
+          check "live observed generation advanced" (latest/=observeGeneration)
+          forM_ [[12,13],[],[5]] $ \values -> submit observeGeneration values "rejected"
+          noCallbacks
+          streamDisableLink stream
+          waitGrant 5 "controls"
+          waitFrame 5
+          restored <- frameGen
+          submit restored [30,40] "submitted"
+          submit restored [] "submitted"
+          submit restored [5] "submitted"
+          check "restored XY and reset" . (==[[45,90],[],[40,50],[30,40],[]]) =<< readIORef calls
+          -- Flip Link during a blocked frame evaluation. The old frame
+          -- remains valid for observation until a matching new frame arrives;
+          -- it must not be withdrawn or consume a score serial.
+          entered <- CC.newEmptyMVar
+          resume <- CC.newEmptyMVar
+          writeIORef gate (Just (entered,resume))
+          check "publisher entered gated sample" . (==Just ()) =<< timeout 4000000 (CC.takeMVar entered)
+          oldFrame <- frameGen
+          exists <- D.doesFileExist resultPath
+          when exists (D.removeFile resultPath)
+          private slot (show (grant !! 2,oldFrame,[80,90] :: [Int]))
+          streamEnableLink stream
+          waitGrant 6 "observe"
+          CC.putMVar resume ()
+          CC.withMVar installed $ \_ -> do
+            check "capability change retains current unexpired frame" =<< D.doesFileExist framePath
+            retained <- frameGen
+            check "stale sample not published" (retained==oldFrame)
+          waitFor "stale in-sample intent rejected" (D.doesFileExist resultPath)
+          rejected <- words <$> readFile resultPath
+          check "stale sample command result" (rejected !! 1==oldFrame && last rejected=="rejected")
+          waitFrame 6
+          replacement <- frameGen
+          check "capability change does not replace score serial" (dropWhile (/=':') replacement==dropWhile (/=':') oldFrame)
+          check "stale intent did not edit" . (==[[45,90],[],[40,50],[30,40],[]]) =<< readIORef calls
+          putStrLn "PASS epoch changes during sample retain observation and score serial"
+          finalGrant <- getGrant
+          check "same lease after restoration" (finalGrant !! 2 == grant !! 2)
+          check "boot marker unchanged" . (==report) . words =<< readFile (entry </> "boot")
+          putStrLn "PASS actual Link, observed epoch changes, stale pending rejection and same-lease XY/reset/seek recovery"
 
 wordsByQuote [] = []
 wordsByQuote raw = let (x,rest) = break (=='"') raw in x:case rest of

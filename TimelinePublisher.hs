@@ -1,4 +1,4 @@
-{-# LANGUAGE TemplateHaskell #-}
+{-# LANGUAGE TemplateHaskell, ForeignFunctionInterface #-}
 -- Transport and publication for composition-defined Groove arrangements.
 module TimelinePublisher
   ( Descriptor(..), Frame(..), Row(..), Publisher
@@ -9,7 +9,7 @@ import Sound.Tidal.Context hiding (array, when, mask)
 import qualified Performance as P
 import qualified Control.Concurrent as CC
 import Control.DeepSeq (force)
-import Control.Exception (evaluate, finally, fromException, bracketOnError, onException, try, SomeException, mask, mask_, AsyncException(ThreadKilled))
+import Control.Exception (evaluate, finally, fromException, bracketOnError, onException, try, SomeException, mask, mask_, AsyncException(ThreadKilled), SomeAsyncException, catch, throwIO)
 import Control.Monad (forever, forM_, unless, when)
 import qualified Control.Concurrent.STM as STM
 import qualified Sound.Tidal.Clock as Clock
@@ -22,7 +22,8 @@ import Data.Maybe (catMaybes)
 import Data.Word (Word64)
 import qualified Data.List as L
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Data.Unique (newUnique, hashUnique)
+import qualified Sound.Tidal.Link as Link
+import Foreign.C.Types (CBool(..))
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric (showHex)
 import qualified System.Directory as D
@@ -117,7 +118,7 @@ remove file = missing (D.removeFile file) ()
 
 -- Exact compile-time identities of the definitions used by this loaded module.
 loadedUnits :: (String,String)
-loadedUnits = ($(stringE (maybe "" id (namePackage 'streamGetnow))),
+loadedUnits = ($(stringE (maybe "" id (namePackage 'streamGetNow))),
                $(stringE (maybe "" id (namePackage ''Pattern))))
 
 supported :: Bool
@@ -184,7 +185,33 @@ scheduleSeekIfIdle stream cycle = STM.atomically $ do
     Clock.NoAction -> STM.writeTVar slot (Clock.SetCycle cycle) >> return True
     _ -> return False
 
-data Lease = Lease String String Integer Word64 FileStatus Worker
+foreign import ccall unsafe "abl_link_is_enabled" linkEnabled :: Link.AbletonLink -> IO CBool
+
+-- A failed/indeterminate native read is not permission. Preserve cancellation.
+readLink :: Stream -> IO (Maybe Bool)
+readLink stream = catch (do
+  enabled <- linkEnabled (Clock.rAbletonLink (sClockRef stream))
+  return $ case enabled of
+    0 -> Just False
+    1 -> Just True
+    _ -> Nothing) $ \err ->
+      case fromException err :: Maybe SomeAsyncException of
+        Just _ -> throwIO err
+        Nothing -> return Nothing
+
+sameLink :: Stream -> Stream -> Bool
+sameLink a b = case (Clock.rAbletonLink (sClockRef a),Clock.rAbletonLink (sClockRef b)) of
+  (Link.AbletonLink x,Link.AbletonLink y) -> x==y
+
+type Capability = CC.MVar (Maybe Bool,Integer)
+
+refreshCapability :: Stream -> Capability -> IO (Maybe Bool,Integer)
+refreshCapability stream cell = CC.modifyMVar cell $ \(before,epoch) -> do
+  now <- readLink stream
+  let next = (now,if now==before then epoch else epoch+1)
+  return (next,next)
+
+data Lease = Lease String String Integer Word64 FileStatus Worker Capability
 
 startPublisher :: Publisher -> Stream -> Stream
   -> CC.MVar (Maybe (P.InstalledScore a)) -> Int
@@ -195,7 +222,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
   CC.modifyMVar_ publisher $ \previous -> do
     unless (P.sameStreamG expected attached &&
             Clock.rAction (sClockRef expected)==Clock.rAction (sClockRef attached) &&
-            cEnableLink (sConfig expected)==cEnableLink (sConfig attached)) (fail "Groove stream mismatch")
+            sameLink expected attached) (fail "Groove stream mismatch")
     unless supported (fail "Unsupported loaded Groove units")
     unless (maybe True (const False) previous) (fail "Groove publisher already registered")
     home <- D.getHomeDirectory >>= D.canonicalizePath
@@ -211,9 +238,8 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
     let root = entry </> boot
     createDirectory root ownerModes
     rootStat <- privateDir root
-    let available = not (cEnableLink (sConfig expected))
-        bootFile = entry </> "boot"
-        bootReport = unwords [boot,fst loadedUnits,snd loadedUnits,if available then "controls" else "observe"]
+    let bootFile = entry </> "boot"
+        bootReport = unwords [boot,fst loadedUnits,snd loadedUnits,"link-v1"]
     let directoriesOwned = catchIOError (and <$> sequence
                   [sameFile parentStat <$> privateDir parent,
                    sameFile entryStat <$> privateDir entry,
@@ -231,7 +257,11 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
         command = root </> "arrangement-command"
         claimed = command ++ ".read"
         leaseTime = 1000000000
-        note challenge session counter = atomicWrite owned selection (unwords [boot,challenge,session,show counter,if available then "controls" else "observe"])
+        note challenge session counter capability = do
+          (link,epoch) <- refreshCapability expected capability
+          let grant = unwords [boot,challenge,session,show counter,if link==Just False then "controls" else "observe",show epoch]
+          previous <- readSlot selection 256
+          unless (fmap fst previous==Just grant) (atomicWrite owned selection grant)
         heartbeat challenge = do
           slot <- readSlot (root </> ("heartbeat-" ++ challenge)) 64
           return (slot >>= readMaybe . fst :: Maybe Integer)
@@ -260,7 +290,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
           return (fmap fst slot==Just session)
     lease <- CC.newMVar Nothing
     replayed <- newIORef Set.empty
-    let clear (Lease challenge session _ _ stat worker) = do
+    let clear (Lease challenge session _ _ stat worker _) = do
           stopWorker (Just worker)
           cleanup ["selection","arrangement.json","arrangement-command","arrangement-command.read","command-result",
                    "heartbeat-"++challenge,"release-"++challenge]
@@ -283,7 +313,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
           now <- getMonotonicTimeNSec
           current <- CC.readMVar lease
           case current of
-            Just (Lease challenge active _ stamp stat _) | ok && active==session && now-stamp<leaseTime -> do
+            Just (Lease challenge active _ stamp stat _ _) | ok && active==session && now-stamp<leaseTime -> do
               ours <- claimOwned challenge stat
               released <- release challenge session
               return (ours && not released)
@@ -291,7 +321,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
         result session generation stat status =
           atomicWrite owned (root </> "command-result")
             (unwords [session,generation,show (deviceID stat),show (fileID stat),status])
-        sample session epoch = do
+        sample session capability = do
           prev <- newIORef (Nothing,0 :: Integer)
           lastPublished <- newIORef Nothing
           pendingSince <- newIORef Nothing
@@ -301,7 +331,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                 if previousName==Just name then return serial else do
                   writeIORef prev (Just name,serial+1)
                   return (serial+1)
-              generation serial = epoch ++ ":" ++ show serial
+              generation epoch serial = show (epoch :: Integer) ++ ":" ++ show serial
               withdraw = do
                 modifyIORef' prev (\(_,serial) -> (Nothing,serial))
                 writeIORef lastPublished Nothing
@@ -330,19 +360,20 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                 forM_ input $ \(raw,stat,_) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
                   Just (token,gen,_) | token==session -> result session gen stat "rejected"
                   _ -> return ()
-              consume serial ident set = do
+              consume epoch serial ident set = do
                 input <- takeCommand
                 forM_ input $ \(raw,stat,observed) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
-                  Just (token,gen,values) | token==session && gen==generation serial -> do
+                  Just (token,gen,values) | token==session && gen==generation epoch serial -> do
                     frame <- readIORef lastPublished
                     now <- getMonotonicTimeNSec
                     let deadline = case frame of
-                          Just (publishedSerial,t) | publishedSerial==serial -> min (t+leaseTime) (observed+leaseTime)
+                          Just (publishedGeneration,t) | publishedGeneration==gen -> min (t+leaseTime) (observed+leaseTime)
                           _ -> 0
                         allowed = do
                           live <- authorized session
+                          current <- refreshCapability expected capability
                           t <- getMonotonicTimeNSec
-                          return (live && available && t<deadline)
+                          return (live && current==(Just False,epoch) && t<deadline)
                     if now>=deadline then result session gen stat "rejected" else do
                       outcome <- newIORef "rejected"
                       dispatch <- timeout (fromIntegral ((deadline-now) `div` 1000)) $
@@ -352,7 +383,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                             [x,y] | all (\v -> v>=0 && v<=127) [x,y] -> apply stream (map fromInteger values) >> writeIORef outcome "submitted"
                             [] -> apply stream [] >> writeIORef outcome "submitted"
                             [target] | target>=0 && target<=toInteger (maxBound :: Int) -> do
-                              nowCycle <- streamGetnow stream
+                              nowCycle <- streamGetNow stream
                               let (descriptor,loop) = transport set
                               forM_ (seekCycle descriptor loop nowCycle (fromInteger target)) $ \cycle -> do
                                 still <- allowed
@@ -376,20 +407,30 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                     serial <- serialFor score
                     -- The dispatch owns its own deadline. Never interrupt it
                     -- using the sampling timeout after claiming a command.
-                    consume serial ident set
+                    (_,epoch) <- refreshCapability expected capability
+                    consume epoch serial ident set
+                    (_,sampleEpoch) <- refreshCapability expected capability
+                    let gen = generation sampleEpoch serial
                     sampled <- getMonotonicTimeNSec
                     snapshot <- timeout 250000 $ do
-                      now <- streamGetnow expected
+                      now <- streamGetNow expected
                       vs <- P.readGState expected
                       stamp <- floor . (*1000) <$> getPOSIXTime
-                      raw <- evaluate (force (encode session stamp now (generation serial) (sampleFrame set now vs tracks)))
+                      raw <- evaluate (force (encode session stamp now gen (sampleFrame set now vs tracks)))
                       identity <- P.identityG expected
                       return (raw,identity)
                     stillAllowed <- authorized session
+                    (_,liveEpoch) <- refreshCapability expected capability
                     case snapshot of
-                      Just (raw,identity) | identity==ident && stillAllowed -> do
-                        atomicWrite owned framePath raw
-                        writeIORef lastPublished (Just (serial,sampled))
+                      Just (raw,identity) | identity==ident && stillAllowed ->
+                        if liveEpoch==sampleEpoch then do
+                          atomicWrite owned framePath raw
+                          writeIORef lastPublished (Just (gen,sampled))
+                        else do
+                          -- Capability changed during encoding; the candidate
+                          -- is stale, but the installed score is still valid.
+                          rejectPending
+                          expireFrame
                       Nothing -> expireFrame
                       _ -> rejectPending >> withdraw
                   (Nothing,_) -> expireFrame
@@ -407,19 +448,19 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
         start challenge counter stamp stat = mask_ $ do
           sessionNonce <- nonce
           let session = "p-" ++ pid ++ "-" ++ sessionNonce
-          epoch <- show . (\n -> toInteger n - toInteger (minBound :: Int)) . hashUnique <$> newUnique
+          capability <- readLink expected >>= \link -> CC.newMVar (link,0)
           done <- CC.newEmptyMVar
-          thread <- CC.forkIOWithUnmask $ \unmask -> unmask (sample session epoch) `finally` CC.putMVar done True
+          thread <- CC.forkIOWithUnmask $ \unmask -> unmask (sample session capability) `finally` CC.putMVar done True
           let worker = (thread,done)
-          CC.modifyMVar_ lease (const (return (Just (Lease challenge session counter stamp stat worker))))
-          note challenge session counter
+          CC.modifyMVar_ lease (const (return (Just (Lease challenge session counter stamp stat worker capability))))
+          note challenge session counter capability
         listener = do
           ok <- owned
           unless ok (fail "Groove root replaced")
           now <- getMonotonicTimeNSec
           active <- CC.readMVar lease
           case active of
-            Just current@(Lease challenge session lastCounter stamp stat worker) -> do
+            Just current@(Lease challenge session lastCounter stamp stat worker capability) -> do
               counter <- heartbeat challenge
               released <- release challenge session
               workerEnded <- not <$> CC.isEmptyMVar (snd worker)
@@ -427,9 +468,13 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
               if released || workerEnded || not ours || now-stamp>=leaseTime then do
                 clear current
                 CC.modifyMVar_ lease (const (return Nothing))
-              else forM_ counter $ \n -> when (n>lastCounter) $ do
-                CC.modifyMVar_ lease (const (return (Just (Lease challenge session n now stat worker))))
-                note challenge session n
+              else do
+                let n = maybe lastCounter (max lastCounter) counter
+                when (n>lastCounter) $
+                  CC.modifyMVar_ lease (const (return (Just (Lease challenge session n now stat worker capability))))
+                -- Refresh independently of the sampler, even while the score
+                -- tracker or scheduler locks are held. No lease change needed.
+                note challenge session n capability
             Nothing -> do
               repairClaim
               proposed <- readSlot claim 64
