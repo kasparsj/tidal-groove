@@ -58,6 +58,7 @@ let childB = replace "s (lane score beat)" "let beat = otherBeat in s (lane scor
 b <- fixtureWithParent "b" (parentB++"\n\nlet committed = (pure \"bd\" :: Pattern String)\n") (replace "s (lane score hat)" "s committed" childB)
 badHandle <- fixtureWithParent "bad-handle" (replace "(at 0 trio)" "(at 0 case)" parent) (replaceAll "inMovement trio $" "inMovement case $" (replace "movement \"trio\"" "movement \"case\"" child))
 badKeyword <- fixtureWithParent "bad-keyword" (parent++"\n\nlet case = 1\n") child
+badTransition <- fixtureWithParent "bad-transition" (parent++"\n\nlet xfade = ()\n") child
 badPure <- fixtureWithParent "bad-pure" (parent++"\n\nlet pure = 1\n") child
 badSemicolon <- fixtureWithParent "bad-semicolon" (parent++"\n\nlet stagedDecl = (); d2 = True\n") child
 badAs <- fixtureWithParent "bad-as" (parent++"\n\nlet stagedDecl@(d2, quiet) = (True, False)\n") child
@@ -68,10 +69,12 @@ badPlacement <- fixtureWithParent "bad-placement" (replace "(at 0 trio)" "(at tr
 :cmd openScore a
 assert "passive load leaves native track only" . (==["2"]) . M.keys =<< tracks
 assert "passive load skips native/manual paragraphs" . not =<< readIORef transportRan
+let probeRow = TrioRow { trioName = "probe", beat = "bd", clap = "~", hat = "~" }
+assert "record construction and update work in live paragraphs" (trioName (probeRow {trioName="edited"}) == "edited")
 let oldHandle = trio
 let oldEdit = inMovement oldHandle $ section "A" [Beat "bd*2", Clap "cp", Hat "hh"]
 let rejectCandidate dir = do { result <- try (openScore dir) :: IO (Either SomeException String); assert ("invalid public candidate rejected: "++dir) (isLeft result) }
-mapM_ rejectCandidate [badHandle,badKeyword,badPure,badSemicolon,badAs,badInfix,badMultiSig,badPlacement]
+mapM_ rejectCandidate [badHandle,badKeyword,badTransition,badPure,badSemicolon,badAs,badInfix,badMultiSig,badPlacement]
 d2 silence
 assert "public name/semicolon/placement rejection leaves A and native tracks intact" . (==["2"]) . M.keys =<< tracks
 
@@ -88,7 +91,7 @@ putStrLn "EXPECTED rejected candidate: bad B pattern"
 putStrLn "END rejected candidate: bad B pattern"
 assert "failed loads preserve native track only" . (==["2"]) . M.keys =<< tracks
 oldEdit
-inMovement trio $ instrument 1 $ \score -> s (lane score beat)
+inMovement trio $ instrument 1 $ \score -> s (lane score (\row -> beat (row {hat = silence})))
 hits 0 "1" >>= assert "A still editable after failed B type and validation" . (==2)
 hits 0 "2" >>= assert "native silence preserved" . (==0)
 

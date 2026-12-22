@@ -72,8 +72,9 @@ returning `Either String row`, the raw patterns to validate, and a
 declarations in these sheets, not in auxiliary bindings or duplicated
 schedules. `openScore` collects ordinary monomorphic `data` / `newtype` /
 `type` declarations and simple named `let` definitions at paragraph level;
-indent continuation lines under each `let`. Record fields and positional
-constructors may be used. The loader generates generation-scoped names for
+indent continuation lines under each `let`. Use distinct field names across record constructors.
+Record construction, selectors and updates work in live paragraphs.
+The row parser must preserve the written section name. The loader generates generation-scoped names for
 the typed declarations and exposes their original selectors, constructors
 and helpers only after validation. Functions must not shadow runtime and
 transport vocabulary or rely on declarations from a previous composition.

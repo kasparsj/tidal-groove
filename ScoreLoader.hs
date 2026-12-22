@@ -1,6 +1,6 @@
 -- Passive score loading for GHCi. Grammar limited to artist paragraphs and
 -- ordinary monomorphic data/value declarations.
-module ScoreLoader (Loader, newLoader, openScoreG, publishAliasesG, scoreScriptG) where
+module ScoreLoader (Loader, newLoader, openScoreG, publishAliasesG, checkedRowG, scoreScriptG) where
 
 import Groove (paragraphsG)
 import Control.Monad (unless, forM)
@@ -90,11 +90,12 @@ keywords = words "_ case class data default deriving do else foreign if import i
 isType xs = not (null xs) && isUpper (head xs) && validIdent xs
 validIdent xs = all (\x -> isAlphaNum x || x=='_' || x=='\'') xs
 
-data Alias = Value String | Type String | Constructor String Int deriving (Eq,Ord,Show)
+data Alias = Value String | Type String | Constructor String Int | Record String [String] deriving (Eq,Ord,Show)
 aliasName :: Alias -> String
 aliasName (Value x) = x
 aliasName (Type x) = x
 aliasName (Constructor x _) = x
+aliasName (Record x _) = x
 
 declarations :: [[String]] -> Either String ([String],[Alias])
 declarations blocks = do
@@ -112,6 +113,7 @@ declarations blocks = do
     sameKind (Value _) (Value _) = True
     sameKind (Type _) (Type _) = True
     sameKind (Constructor _ _) (Constructor _ _) = True
+    sameKind (Record _ _) (Record _ _) = True
     sameKind _ _ = False
     parse b@(first:rest)
       | Just line <- L.stripPrefix "let " first = do
@@ -203,7 +205,7 @@ parseConstructor :: [String] -> Either String [Alias]
 parseConstructor (name:"{":fields)
   | isType name, not (null fields), last fields=="}" = do
       names <- fieldNames (splitTop "," (init fields))
-      return (Constructor name (length names):map Value names)
+      return [Record name names]
   where
     fieldNames [] = Right []
     fieldNames pieces = collect [] pieces
@@ -278,7 +280,13 @@ loadMovement (path,source) = do
     [a,b,c,d,e] | Just v <- readMaybe a, Just n <- readMaybe b, n>0, v>=0, v<=127,
                   all isValue [c,d,e] -> Right (v,n,c,d,e)
     _ -> Left "Expected Y coordinate, positive width, label, row parser and raw patterns"
-  let unscoped = [hd | hd:_ <- blocks, any (`startsWith` hd) ["section","instrument"]]
+  -- Never drop a section silently when a scope word is misspelled.
+  let childCommand line = case codeTokens line of
+        [] -> False
+        ts@(first:_) -> isChild first || any isChild [cmd | ("$",cmd) <- zip ts (tail ts)]
+      isChild cmd = cmd == "section" || cmd == "instrument"
+      unscoped = [hd | b@(hd:_) <- blocks, not (startsWith "inMovement" hd),
+                       not (any (`startsWith` hd) ["let","data","type","newtype"]), any childCommand b]
   unless (null unscoped) (Left "Start each child paragraph with inMovement and its movement handle")
   children <- mapM (child handle) [b | b@(hd:_) <- blocks, startsWith "inMovement" hd]
   let sections = [x | Left x <- children]
@@ -313,6 +321,13 @@ placement handles movement idx (name,expr) = do
       in Right (name,concat (rewrite 0 (lexScore expr)))
     _ -> Left ("Invalid placement or reference for "++name)
 
+-- A section must be addressable by its written name on later live edits.
+checkedRowG :: (row -> String) -> (String -> [cell] -> Either String row) -> String -> [cell] -> Either String row
+checkedRowG label parse name cells = do
+  row <- parse name cells
+  unless (label row == name) (Left ("Row parser changed section name: " ++ name))
+  return row
+
 scoreScriptG :: Int -> [String] -> String -> [(FilePath,String)] -> Either String String
 scoreScriptG attempt stale parentSource files = do
   moves <- mapM loadMovement files
@@ -337,9 +352,25 @@ scoreScriptG attempt stale parentSource files = do
     (Left "Expected all parent sections in numbered movement order")
   placements <- sequence (zipWith3 (placement handles) moves [0..] parentSections)
   (decls,aliases) <- declarations (parent++other)
-  let declared = map aliasName aliases
-      reserved = ["tidal","grooveRuntime","scoreLoader","openScore","within","inMovement","section","instrument","movement","compositionPolicy","at","stagger","only","hush","once","asap","first","list","p","mute","unmute","solo","unsolo","all","resetCycles","setcps","setI","setF","setS","setB","setR","seekCycle","loopSection","returnToScore","restoreWritten","showAnchorsG","gf","gi","padG","resetG","morphG","sweepG","alignG","spinG","accentsG","improvG","positionG","readGState","viewG","startControlBridgeG","pure","seq","return","id","map","either","error","undefined","fail","show","read","Prelude","Runtime","Loader","Groove","Phrase","Pattern","ControlPattern","VoicePolicy","State","Time","P","A","True","False","Just","Nothing","Left","Right","IO","Maybe","Either","String","Double","Int","Integer","Bool","Char","Ordering","LT","EQ","GT","Note","Arc","Event"]
-        ++ ["d"++show i | i <- [1..16 :: Int]]
+  let selectors = concat [fields | Record _ fields <- aliases]
+  unless (length selectors == length (L.nub selectors))
+    (Left "Use distinct field names for each record constructor")
+  let declared = map aliasName aliases ++ selectors
+      reserved = concatMap words
+        [ "tidal grooveRuntime scoreLoader openScore within inMovement section instrument movement"
+        , "compositionPolicy at stagger only hush once asap first list p mute unmute solo unsolo all"
+        , "resetCycles setcps setI setF setS setB setR seekCycle loopSection returnToScore"
+        , "restoreWritten showAnchorsG gf gi padG resetG morphG sweepG alignG spinG accentsG improvG"
+        , "positionG readGState viewG startControlBridgeG pure seq return id map either error"
+        , "undefined fail show read Prelude Runtime Loader Groove Phrase Pattern ControlPattern"
+        , "VoicePolicy State Time P A True False Just Nothing Left Right IO Maybe Either String"
+        , "Double Int Integer Bool Char Ordering LT EQ GT Note Arc Event bootWorkspace loadScript"
+        , "bootConfig bootCapture oscmap openframeworks nudgeAll xfade xfadeIn histpan wait waitT"
+        , "jump jumpIn jumpIn' jumpMod mortal interpolate interpolateIn clutch clutchIn anticipate"
+        , "anticipateIn forId s sound silence fast slow orbit cps streamReplace streamSetCPS"
+        , "gain n note pan speed rev stack every slowcat fastcat cat sometimes rarely often always"
+        , "streamResetCycles lane defaultPolicyG plainFinishG firstFollowG varyG"
+        ] ++ ["d"++show i | i <- [1..16 :: Int]]
       generated x = any (`L.isPrefixOf` x) ["scoreCandidate","ScoreCandidate","checkedscoreCandidate","CheckedScoreCandidate","scoreStaleCandidate","ScoreStaleCandidate"]
       protected x = x `elem` reserved || generated x
       rowReferences = concatMap (\m -> [rowLabel m,rowParser m,rawPatterns m]) moves
@@ -367,7 +398,7 @@ scoreScriptG attempt stale parentSource files = do
       indent expr = L.intercalate "\n    " (lines expr)
       list = ("["++) . (++"]") . L.intercalate ","
       makeMove i m =
-        [bind (rowRef i j) (rename (rowParser m++" "++show name++" "++expr)) | (j,(name,expr)) <- zip [1..] (rows m)]
+        [bind (rowRef i j) (rename ("Loader.checkedRowG "++rowLabel m++" "++rowParser m++" "++show name++" "++expr)) | (j,(name,expr)) <- zip [1..] (rows m)]
         ++ [bind (voiceRef i j) (rename ("Prelude.id "++expr)) | (j,expr) <- voices m]
         ++ [fresh ("movement"++show i) ++ " = P.Movement "++show (movementName m)++" "++show (yCoord m)++
             " (P.ScoreSpec "++unwords (map (rename . ($ m)) [rowLabel,rowParser,rawPatterns])++")"++
@@ -376,6 +407,10 @@ scoreScriptG attempt stale parentSource files = do
       aliasCode name a = case a of
         Value x -> name x++" = "++stageName x
         Type x -> "type "++name x++" = "++stageName x
+        -- Generate real selectors so the same record syntax works both
+        -- in the staged sheet and when a paragraph is evaluated live.
+        Record x fields -> "pattern "++name x++" {"++L.intercalate "," args++"} = "++unwords (stageName x:args)
+          where args = map name fields
         Constructor x argc -> "pattern "++unwords (name x:args)++" = "++unwords (stageName x:args)
           where args = ["field"++show j | j <- [1..argc]]
       aliasesFor f = map (aliasCode f) aliases

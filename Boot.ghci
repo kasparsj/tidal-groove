@@ -1,4 +1,12 @@
--- GHCi clears interactive bindings on :load. Keep the resolved workspace
--- across that boundary without looking it up a second time.
-:cmd return (":set " ++ show ("-i" ++ (bootWorkspace </> "tidal-groove")))
-:cmd return (unlines [":load Runtime ScoreLoader", ":module Prelude", "let bootWorkspace = " ++ show bootWorkspace ++ " :: FilePath"])
+-- Pin the entry files and search their directory before the editor cwd.
+let engineDir = bootWorkspace </> "tidal-groove"
+:cmd return (":set -i " ++ show ("-i" ++ engineDir) ++ " -i.")
+-- :load clears interactive bindings. Recreate only the workspace path.
+:{
+let bootCommands = unlines
+      [ ":load " ++ unwords [show (engineDir </> file) | file <- ["Runtime.hs", "ScoreLoader.hs"]]
+      , ":module Prelude"
+      , "let bootWorkspace = " ++ show bootWorkspace ++ " :: FilePath"
+      ]
+:}
+:cmd return bootCommands

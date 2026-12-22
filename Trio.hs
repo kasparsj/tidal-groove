@@ -3,7 +3,7 @@
 import qualified Performance as P
 import Groove (Phrase(..), lane)
 import qualified Runtime as R
-import ScoreLoader (scoreScriptG)
+import ScoreLoader (checkedRowG, scoreScriptG)
 import Variation (VoicePolicy(..))
 import Sound.Tidal.Context
 import Control.Concurrent (readMVar)
@@ -74,6 +74,22 @@ runTests = do
     (all (`L.isInfixOf` good) ["scoreCandidate1_row0_1", "scoreCandidate1_row0_2", "scoreCandidate1_voice0_1","scoreCandidate1_voice0_3"] &&
       all (not . (`L.isInfixOf` good)) ["setcps","resetCycles"])
   assert "fresh candidate definitions" ("scoreCandidate2_row0_1" `L.isInfixOf` either error id (compile 2 parent source))
+  assert "boot and native vocabulary cannot be replaced by score declarations"
+    (all (\name -> bad (parent++"\n\nlet "++name++" = ()") source)
+      ["bootWorkspace","loadScript","xfade","jumpIn'","nudgeAll","silence","s","fast","within","gain","note","stack","lane","d16"])
+  assert "mismatched section labels cannot enter the written score"
+    (case checkedRowG fst (\n cs -> Right ("other "++n, cs)) "A" ([] :: [Int]) of
+       Left _ -> "Loader.checkedRowG" `L.isInfixOf` good
+       Right _ -> False)
+  assert "shared record selector names rejected before publication"
+    (bad (parent++"\n\ndata Shared = One {val :: Int} | Two {val :: Int}") source)
+  assert "misspelled section scopes cannot silently shorten a movement"
+    (all (\prefix -> bad parent (source++"\n"++prefix++"section \"C\" [\"bd\"]\n"))
+      ["inMovemnt trio $ ", "within trio $\n  ", "inMovemnt trio\n  "])
+  assert "helper arguments may use command names"
+    (not (bad parent (source++"\nlet doubleName section = section ++ section\n")))
+  assert "manual native transforms and quoted command names are not edits"
+    (not (bad parent (source++"\nd1 $ within (0,1) (fast 2) $ s \"section instrument\"\n")))
   assert "wrong lexical target" (bad parent (source ++ "\ninMovement other $ section \"C\" [\"bd\"]\n"))
   assert "duplicate section" (bad parent (source ++ "\ninMovement trio $ section \"B\" [\"bd\"]\n"))
   assert "missing/duplicate/malformed parent sections" (all (\p -> bad p source)
