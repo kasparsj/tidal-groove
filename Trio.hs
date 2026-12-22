@@ -22,6 +22,17 @@ sheet = Phrase 4 [("A",["bd","cp","hh"]),("B",["bd*2","~","hh*4"])]
 voices :: [Phrase Row -> ControlPattern]
 voices = [\score -> s (lane score ((!! i) . snd)) | i <- [0..2]]
 
+-- An instrument can inspect another section before rendering its own.
+-- A malformed edit to A must therefore be caught even if it breaks B.
+crossSectionVoice :: Phrase Row -> ControlPattern
+crossSectionVoice score@(Phrase _ rows) = Pattern render Nothing Nothing
+  where
+    bad = length (queryArc (head (snd (head rows))) (Arc 0 1)) > 1
+    render state
+      | bad && start (arc state) < 7 && stop (arc state) > 6 =
+          error "A's new pattern breaks B"
+      | otherwise = query ((voices !! 2) score) state
+
 assert :: String -> Bool -> IO ()
 assert msg ok = unless ok (error msg)
 
@@ -92,8 +103,31 @@ main = do
   P.restoreWritten trio
   expect "original B restored" 4 [2,0,4]
   hits 0 "16" >>= assert "restore leaves native d16" . (==5)
+  -- Exercise the cross-section dependency as a live-edited instrument and
+  -- as a written instrument hidden behind a native replacement.
+  let rejectCrossEdit session = do
+        (identityBefore,before) <- P.scoreSnapshotG tidal
+        activeBefore <- readMVar (P.installedG session)
+        reject (P.section session "A" ["bd*2","cp","hh"])
+        activeAfter <- readMVar (P.installedG session)
+        (identityAfter,afterEdit) <- P.scoreSnapshotG tidal
+        let onsets live = [maybe [] (P.onsetsG M.empty t . psPattern) (M.lookup i live)
+                          | t <- [0,6], i <- ["1","2","3"]]
+            scoreHits active = case active of
+              Just (P.InstalledScore _ _ set) -> length (queryArc (lane (P.scoreG set) (head . snd)) (Arc 0 1))
+              Nothing -> 0
+        assert "failed cross-section edit preserves score" (scoreHits activeBefore == 1 && scoreHits activeAfter == 1)
+        assert "failed cross-section edit preserves playback" (identityBefore == identityAfter && onsets before == onsets afterEdit)
+  instrument 3 crossSectionVoice
+  rejectCrossEdit trio
   P.hush trio
+  let guardedVoices = take 2 voices ++ [crossSectionVoice]
+  guarded <- P.newComposition tidal spec sheet guardedVoices (P.renderPhrase guardedVoices) (const (return ()))
+  mapM_ (uncurry (P.instrument guarded)) (zip [1..] voices)
+  streamReplace tidal "3" silence
+  rejectCrossEdit guarded
+  P.hush guarded
   after <- tracks
-  cleared <- readMVar (P.installedG trio)
+  cleared <- readMVar (P.installedG guarded)
   assert "hush clears tracks and ownership" (M.null after && maybe True (const False) cleared)
   putStrLn "Independent trio: passive load, edits, loop, native takeover, rejoin, restore and hush passed"

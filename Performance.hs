@@ -260,19 +260,18 @@ sectionIndex composition name = maybe (Left ("Unknown section " ++ name)) Right
 section :: Composition row cell -> String -> [cell] -> IO ()
 section composition name cells = do
   row <- either fail pure (parseSectionG spec name cells)
-  index <- either fail pure (sectionIndex composition name)
+  _ <- either fail pure (sectionIndex composition name)
   let update set = do
         next <- replaceRow (sectionNameG spec) name row (scoreG set)
         let Phrase _ rows = next
         deepseq (map (sectionNameG spec) rows) (Right (set {scoreG = next}))
       validate set = do
         validatePatternsG (previewArcs spec (scoreG set)) (rawPatternsG spec row)
-        let Phrase width _ = scoreG set
-            start = width * fromIntegral index
-            arcs = [Arc (base+start-1) (base+start+width+1) | base <- previewOffsetsG spec]
+        let arcs = [Arc (start arc-1) (stop arc+1) | arc <- previewArcs spec (scoreG set)]
             composed = map ($ scoreG set) (writtenVoicesG composition)
             edited = map ($ scoreG set) (M.elems (partsG set))
-        -- Validate hidden written voices as well as edited voices before reconnecting.
+        -- Each instrument can depend on any section. Preview the complete
+        -- periods and their adjacent cycles, including hidden written voices.
         validatePatternsG arcs (composed ++ edited)
   rewriteComposition composition FollowG validate update (const (return ()))
   where spec = scoreSpecG composition
