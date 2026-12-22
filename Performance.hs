@@ -1,10 +1,11 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings, MultiParamTypeClasses, FlexibleInstances, TypeFamilies #-}
 module Performance where
 
 import Sound.Tidal.Context hiding (mask)
 import Variation
 import Groove (Phrase(..), replaceRow)
 import ControlBridge (openBridgeG)
+import qualified Arrangement as A
 import qualified Control.Concurrent as CC
 import Control.Exception (evaluate, mask)
 import Control.DeepSeq (deepseq)
@@ -136,7 +137,7 @@ validatePatternsG arcs patterns =
 data ClaimG = FollowG | ClaimG Int | StartG
 
 rewriteTrackedG :: Stream -> CC.MVar (Maybe (InstalledScore a)) -> Int
-  -> (StreamIdentity,a) -> ClaimG -> (a -> [ControlPattern]) -> (a -> IO ())
+  -> (StreamIdentity,a) -> (a -> ClaimG) -> (a -> [ControlPattern]) -> (a -> IO ())
   -> (a -> Either String a) -> (Stream -> IO ()) -> IO ()
 rewriteTrackedG stream installed lanes (initial,base) claim render validate change reset = mask $ \restore ->
   CC.modifyMVarMasked_ installed $ \active -> do
@@ -146,7 +147,7 @@ rewriteTrackedG stream installed lanes (initial,base) claim render validate chan
           Just (InstalledScore _ tracks edits) -> (tracks,edits)
           Nothing -> (M.empty,base)
     following <- followingTracksG owned previousTracks
-    let claimed i = M.member (show i) following || case claim of
+    let claimed i = M.member (show i) following || case claim previous of
           FollowG -> False
           ClaimG j -> i==j
           StartG -> M.notMember (show i) previousTracks
@@ -185,130 +186,268 @@ data ScoreSpec row cell = ScoreSpec
   , previewOffsetsG :: [Time]
   }
 
+data Movement row cell = Movement
+  { movementNameG :: String
+  , movementYG :: Int
+  , movementSpecG :: ScoreSpec row cell
+  , movementScoreG :: Phrase row
+  , movementVoicesG :: [Phrase row -> ControlPattern]
+  }
+
+data Placement = Placement Int [(Int,Int)] (Maybe Int) Bool deriving (Eq,Show)
+
+at :: Int -> Int -> Placement
+at start key = Placement key [(0,start)] Nothing False
+
+stagger :: [Int] -> Int -> Int -> Placement
+stagger starts end key = Placement key (zip [1..] starts) (Just end) True
+
+only :: Int -> Int -> Int -> Int -> Placement
+only lane start end key = Placement key [(lane,start)] (Just end) False
+
 data SetG row = SetG
-  { standaloneG :: !Bool
-  , partsG :: !(M.Map Int (Phrase row -> ControlPattern))
-  , scoreG :: !(Phrase row)
+  { rehearsalG :: !(Maybe Int)
+  , partsG :: !(M.Map (Int,Int) (Phrase row -> ControlPattern))
+  , scoresG :: !(M.Map Int (Phrase row))
+  , placementsG :: ![(String,Placement)]
   , loopG :: !(Maybe Int)
   }
 
-writtenSetG :: Phrase row -> Bool -> SetG row
-writtenSetG score standalone = SetG standalone M.empty score Nothing
+writtenSetG :: [Movement row cell] -> [(String,Placement)] -> Maybe Int -> SetG row
+writtenSetG movements placements rehearsal = SetG rehearsal M.empty
+  (M.fromList (zip [0..] (map movementScoreG movements))) placements Nothing
 
-effectiveVoices :: [Phrase row -> ControlPattern] -> SetG row -> [Phrase row -> ControlPattern]
-effectiveVoices voices set = zipWith (\i voice -> M.findWithDefault voice i (partsG set)) [1..] voices
+effectiveVoices :: Int -> [Phrase row -> ControlPattern] -> SetG row -> [Phrase row -> ControlPattern]
+effectiveVoices key voices set =
+  zipWith (\i voice -> M.findWithDefault voice (key,i) (partsG set)) [1..] voices
 
--- The basic renderer repeats the complete phrase, or loops the chosen section
--- while still passing the complete score to each instrument.
-renderPhrase :: [Phrase row -> ControlPattern] -> SetG row -> [ControlPattern]
-renderPhrase voices set = zipWith (\i p -> applyLoop p # orbit (pure i)) [0..] patterns
+windowsG :: Int -> SetG row -> Either String [[A.Window]]
+windowsG lanes set = do
+  let placements = placementsG set
+      names = map fst placements
+  unless (all (not . null) names && length names == length (L.nub names))
+    (Left "Expected distinct nonempty placement names")
+  mapM_ check (map snd placements)
+  mapM windows [1..lanes]
   where
-    patterns = map ($ scoreG set) (effectiveVoices voices set)
-    Phrase width _ = scoreG set
-    applyLoop p = case loopG set of
-      Nothing -> p
-      Just i -> timeLoop (pure width) (rotL (fromIntegral i * width) p)
+    duration key = case M.lookup key (scoresG set) of
+      Just (Phrase width rows) -> floor (width * fromIntegral (length rows))
+      Nothing -> 0
+    check (Placement key starts end fullStagger) = do
+      unless (duration key > 0) (Left "Unknown movement or invalid duration")
+      unless (not (null starts) &&
+        ((map fst starts == [0] && end == Nothing) || all (\i -> i>=1 && i<=lanes) (map fst starts)) &&
+        length starts == length (L.nub (map fst starts)))
+        (Left "Invalid placement lane list")
+      unless (all (\(_,a) -> a>=0 && maybe True (>a) end) starts)
+        (Left "Invalid placement entrance or end")
+      unless (not fullStagger || length starts == lanes)
+        (Left "Stagger must cover every lane")
+    windows i = do
+      let entries = [(a,key,end) | (_,Placement key starts end _) <- placementsG set,
+                    (j,a) <- starts, j==i || j==0]
+          entrances = map (\(a,_,_) -> a) entries
+      unless (and (zipWith (<) entrances (drop 1 entrances)))
+        (Left "Placement entrances must ascend per lane")
+      return [A.Window a (min (maybe natural id end) next) key
+             | ((a,key,end),following) <- zip entries (map Just (drop 1 entrances) ++ [Nothing]),
+               let natural = maybe (a+duration key) id following,
+               let next = maybe (maybe natural id end) id following]
 
-writtenReference :: (SetG row -> [ControlPattern]) -> Phrase row -> SetG row -> [ControlPattern]
-writtenReference render score set =
-  render ((writtenSetG score (standaloneG set)) {loopG = loopG set})
+scheduleG :: A.Arrangement -> SetG row -> Time -> Int -> Int
+scheduleG ar set t i = case rehearsalG set of
+  Nothing -> A.scheduled ar t i
+  Just key -> maybe (A.scheduledBand ar key t) ((A.bandBases ar !! key) +) (loopG set)
+
+renderPhrase :: [Movement row cell] -> SetG row -> [ControlPattern]
+renderPhrase movements set = case rehearsalG set of
+  Just key -> zipWith (\i p -> applyLoop key p # orbit (pure i)) [0..] (patterns key)
+  Nothing -> case windowsG lanes set of
+    Left err -> error err
+    Right windows -> case A.arrangement bands windows policy of
+      Left err -> error err
+      Right ar -> [A.mappedLane ar (A.scheduled ar) i # orbit (pure (i-1)) | i <- [1..lanes]]
+  where
+    lanes = length (movementVoicesG (head movements))
+    patterns key = map ($ scoresG set M.! key) (effectiveVoices key (movementVoicesG (movements !! key)) set)
+    bands = [A.Band (movementNameG m) (movementYG m) width (map (sectionNameG (movementSpecG m)) rows) (patterns key)
+            | (key,m) <- zip [0..] movements, let Phrase width rows = scoresG set M.! key]
+    policy = A.Policy (\_ _ _ -> False) (const id) (\_ _ -> False) (\_ _ _ _ -> False) (\_ _ p -> p)
+    applyLoop key p = case loopG set of
+      Nothing -> p
+      Just i -> let Phrase width _ = scoresG set M.! key
+                in timeLoop (pure width) (rotL (fromIntegral i * width) p)
 
 data Composition row cell = Composition
   { compositionStreamG :: Stream
   , installedG :: CC.MVar (Maybe (InstalledScore (SetG row)))
   , initialIdentityG :: StreamIdentity
-  , scoreSpecG :: ScoreSpec row cell
-  , writtenScoreG :: Phrase row
-  , writtenVoicesG :: [Phrase row -> ControlPattern]
+  , movementsG :: [Movement row cell]
+  , writtenPlacementsG :: [(String,Placement)]
   , renderScoreG :: SetG row -> [ControlPattern]
   , resetScoreControlsG :: Stream -> IO ()
   }
+
+writtenReference :: Composition row cell -> SetG row -> [ControlPattern]
+writtenReference c set = renderScoreG c
+  ((writtenSetG (movementsG c) (placementsG set) (rehearsalG set)) {loopG = loopG set})
 
 previewArcs :: ScoreSpec row cell -> Phrase row -> [Arc]
 previewArcs spec (Phrase width rows) =
   [Arc offset (offset + width * fromIntegral (length rows)) | offset <- previewOffsetsG spec]
 
-newComposition :: Stream -> ScoreSpec row cell -> Phrase row
-  -> [Phrase row -> ControlPattern] -> (SetG row -> [ControlPattern])
-  -> (Stream -> IO ()) -> IO (Composition row cell)
-newComposition stream spec score@(Phrase width rows) voices render reset = do
-  let names = map (sectionNameG spec) rows
-      arcs = previewArcs spec score
-  unless (width > 0 && not (null rows) && not (null voices) && not (null arcs))
-    (fail "Expected positive section width, sections, instruments and preview offsets")
-  unless (length names == length (L.nub names) && all (not . null) names)
-    (fail "Expected distinct nonempty section names")
-  validatePatternsG arcs (concatMap (rawPatternsG spec) rows)
-  validatePatternsG arcs (map ($ score) voices)
+-- Include the actual time range after a transition edit, plus neighbours.
+movementArcs :: Int -> [A.Window] -> [Arc]
+movementArcs key windows = case [(a,b) | A.Window a b j <- windows, j==key] of
+  [] -> []
+  spans -> [Arc (fromIntegral (minimum (map fst spans))-1)
+                (fromIntegral (maximum (map snd spans))+1)]
+
+editArcs :: Composition row cell -> SetG row -> Int -> IO [Arc]
+editArcs c set key = do
+  movement <- either fail pure (movementAt c key)
+  let local = [Arc (start a-1) (stop a+1) |
+               a <- previewArcs (movementSpecG movement) (scoresG set M.! key)]
+  case rehearsalG set of
+    Just _ -> return local
+    Nothing -> do
+      windows <- either fail pure (windowsG (laneCountG c) set)
+      return (L.nub (local ++ movementArcs key (concat windows)))
+
+newComposition :: Stream -> [Movement row cell] -> [(String,Placement)]
+  -> (SetG row -> [ControlPattern]) -> (Stream -> IO ()) -> IO (Composition row cell)
+newComposition stream movements placements render reset = do
+  unless (not (null movements) && lanes > 0 &&
+          all ((== lanes) . length . movementVoicesG) movements) (fail "Expected equal positive lane counts")
+  let names = map movementNameG movements
+  unless (all (not . null) names && length names == length (L.nub names)) (fail "Expected distinct movement names")
+  mapM_ validateWritten movements
+  _ <- either fail pure (windowsG lanes (writtenSetG movements placements Nothing))
   initial <- identityG stream
   installed <- newInstalledG
-  return (Composition stream installed initial spec score voices render reset)
+  return (Composition stream installed initial movements placements render reset)
+  where
+    lanes = length (movementVoicesG (head movements))
+    validateWritten movement = do
+      let spec = movementSpecG movement
+          score@(Phrase width rows) = movementScoreG movement
+          names = map (sectionNameG spec) rows
+          arcs = previewArcs spec score
+      unless (width > 0 && not (null rows) && not (null arcs)) (fail "Expected positive section width, sections and preview offsets")
+      unless (length names == length (L.nub names) && all (not . null) names)
+        (fail "Expected distinct nonempty section names")
+      validatePatternsG arcs (concatMap (rawPatternsG spec) rows ++ map ($ score) (movementVoicesG movement))
 
-rewriteComposition :: Composition row cell -> ClaimG -> (SetG row -> IO ())
+laneCountG :: Composition row cell -> Int
+laneCountG = length . movementVoicesG . head . movementsG
+
+rewriteComposition :: Composition row cell -> Int -> (SetG row -> ClaimG) -> (SetG row -> IO ())
   -> (SetG row -> Either String (SetG row)) -> (Stream -> IO ()) -> IO ()
-rewriteComposition composition claim =
+rewriteComposition composition key claim =
   rewriteTrackedG (compositionStreamG composition) (installedG composition)
-    (length (writtenVoicesG composition))
-    (initialIdentityG composition, writtenSetG (writtenScoreG composition) True)
+    (laneCountG composition)
+    (initialIdentityG composition, writtenSetG (movementsG composition) (writtenPlacementsG composition) (Just key))
     claim (renderScoreG composition)
 
-sectionIndex :: Composition row cell -> String -> Either String Int
-sectionIndex composition name = maybe (Left ("Unknown section " ++ name)) Right
-  (L.elemIndex name (map (sectionNameG (scoreSpecG composition)) rows))
-  where Phrase _ rows = writtenScoreG composition
+movementAt :: Composition row cell -> Int -> Either String (Movement row cell)
+movementAt c key = case drop key (movementsG c) of
+  m:_ | key >= 0 -> Right m
+  _ -> Left "Unknown movement"
 
-section :: Composition row cell -> String -> [cell] -> IO ()
-section composition name cells = do
+sectionIndex :: Movement row cell -> String -> Either String Int
+sectionIndex movement name = maybe (Left ("Unknown section " ++ name)) Right
+  (L.elemIndex name (map (sectionNameG (movementSpecG movement)) rows))
+  where Phrase _ rows = movementScoreG movement
+
+ensureMovement :: Int -> SetG row -> Either String (SetG row)
+ensureMovement key set
+  | maybe True (==key) (rehearsalG set) = Right set
+  | otherwise = Left "Hush before rehearsing another movement"
+
+class SectionInput cell value where
+  section :: Composition row cell -> Int -> String -> value -> IO ()
+
+instance (cell ~ value) => SectionInput cell [value] where
+  section = childSection
+
+instance SectionInput cell Placement where
+  section = placementSection
+
+childSection :: Composition row cell -> Int -> String -> [cell] -> IO ()
+childSection composition key name cells = do
+  movement <- either fail pure (movementAt composition key)
+  let spec = movementSpecG movement
   row <- either fail pure (parseSectionG spec name cells)
-  _ <- either fail pure (sectionIndex composition name)
+  _ <- either fail pure (sectionIndex movement name)
   let update set = do
-        next <- replaceRow (sectionNameG spec) name row (scoreG set)
+        current <- ensureMovement key set
+        next <- replaceRow (sectionNameG spec) name row (scoresG current M.! key)
         let Phrase _ rows = next
-        deepseq (map (sectionNameG spec) rows) (Right (set {scoreG = next}))
+        deepseq (map (sectionNameG spec) rows) (Right (current {scoresG = M.insert key next (scoresG current)}))
       validate set = do
-        validatePatternsG (previewArcs spec (scoreG set)) (rawPatternsG spec row)
-        let arcs = [Arc (start arc-1) (stop arc+1) | arc <- previewArcs spec (scoreG set)]
-            composed = map ($ scoreG set) (writtenVoicesG composition)
-            edited = map ($ scoreG set) (M.elems (partsG set))
-        -- Each instrument can depend on any section. Preview the complete
-        -- periods and their adjacent cycles, including hidden written voices.
-        validatePatternsG arcs (composed ++ edited)
-  rewriteComposition composition FollowG validate update (const (return ()))
-  where spec = scoreSpecG composition
+        arcs <- editArcs composition set key
+        let score = scoresG set M.! key
+            composed = map ($ score) (movementVoicesG movement)
+            edited = map ($ score) [voice | ((j,_),voice) <- M.toList (partsG set), j==key]
+        validatePatternsG arcs (rawPatternsG spec row ++ composed ++ edited)
+  rewriteComposition composition key (const FollowG) validate update (const (return ()))
 
-instrument :: Composition row cell -> Int -> (Phrase row -> ControlPattern) -> IO ()
-instrument composition i voice = do
-  let count = length (writtenVoicesG composition)
-  unless (i >= 1 && i <= count) (fail ("Choose a voice from 1 to " ++ show count))
-  rewriteComposition composition (ClaimG i)
-    (\set -> validatePatternsG (previewArcs (scoreSpecG composition) (scoreG set)) [voice (scoreG set)])
-    (\set -> Right (set {partsG = M.insert i voice (partsG set)})) (const (return ()))
+placementSection :: Composition row cell -> Int -> String -> Placement -> IO ()
+placementSection c key name placement = do
+  let sameShape (Placement oldKey oldStarts _ oldStagger) (Placement newKey newStarts _ newStagger) =
+        oldKey==newKey && map fst oldStarts==map fst newStarts && oldStagger==newStagger
+  let update set = do
+        let placements = placementsG set
+        unless (name `elem` map fst placements) (Left ("Unknown placement " ++ name))
+        let previous = head [p | (n,p) <- placements, n==name]
+        unless (sameShape previous placement) (Left "Placement edits retain the reference and lane set")
+        return set {placementsG = [(n,if n==name then placement else p) | (n,p) <- placements],
+                    rehearsalG = Nothing, loopG = Nothing}
+      validate set = do
+        ws <- either fail pure (windowsG (laneCountG c) set)
+        let windows = concat ws
+        mapM_ (validateMovement set windows) (zip [0..] (movementsG c))
+        let boundaries = L.nub [fromIntegral t | A.Window a b _ <- windows, t <- [a,b]]
+        validatePatternsG [Arc (t-1) (t+1) | t <- boundaries] (renderScoreG c set)
+      validateMovement set windows (movementKey,movement) = do
+        let score = scoresG set M.! movementKey
+            voices = movementVoicesG movement ++
+              [voice | ((j,_),voice) <- M.toList (partsG set), j==movementKey]
+        validatePatternsG (movementArcs movementKey windows) (map ($ score) voices)
+  rewriteComposition c key (\set -> maybe FollowG (const StartG) (rehearsalG set)) validate update (const (return ()))
 
-switchLoop :: Composition row cell -> Maybe Int -> IO ()
-switchLoop composition index = rewriteComposition composition FollowG (const (return ()))
-  (\set -> if standaloneG set then Right (set {loopG = index})
-    else Left "Section loops are available only in standalone mode") (const (return ()))
+instrument :: Composition row cell -> Int -> Int -> (Phrase row -> ControlPattern) -> IO ()
+instrument composition key i voice = do
+  _ <- either fail pure (movementAt composition key)
+  unless (i >= 1 && i <= laneCountG composition) (fail "Invalid instrument number")
+  rewriteComposition composition key (const (ClaimG i))
+    (\set -> do
+      arcs <- editArcs composition set key
+      validatePatternsG arcs [voice (scoresG set M.! key)])
+    (\set -> do
+      current <- ensureMovement key set
+      return current {partsG = M.insert (key,i) voice (partsG current)})
+    (const (return ()))
 
-loopSection :: Composition row cell -> String -> IO ()
-loopSection composition name = either fail (switchLoop composition . Just) (sectionIndex composition name)
+switchLoop :: Composition row cell -> Int -> Maybe Int -> IO ()
+switchLoop composition key index = rewriteComposition composition key (const FollowG) (const (return ()))
+  (\set -> if rehearsalG set == Just key then Right (set {loopG = index})
+    else Left "Section loops are available only in the current movement rehearsal") (const (return ()))
 
-returnToScore :: Composition row cell -> IO ()
-returnToScore composition = switchLoop composition Nothing
+loopSection :: Composition row cell -> Int -> String -> IO ()
+loopSection composition key name = do
+  movement <- either fail pure (movementAt composition key)
+  either fail (switchLoop composition key . Just) (sectionIndex movement name)
 
-restoreWritten :: Composition row cell -> IO ()
-restoreWritten composition = rewriteComposition composition FollowG (const (return ()))
-  (Right . writtenSetG (writtenScoreG composition) . standaloneG) (resetScoreControlsG composition)
+returnToScore :: Composition row cell -> Int -> IO ()
+returnToScore composition key = switchLoop composition key Nothing
+
+restoreWritten :: Composition row cell -> Int -> IO ()
+restoreWritten composition key = rewriteComposition composition key (const FollowG) (const (return ()))
+  (Right . writtenSetG (movementsG composition) (writtenPlacementsG composition) . rehearsalG) (resetScoreControlsG composition)
 
 hush :: Composition row cell -> IO ()
 hush composition = hushTrackedG (compositionStreamG composition) (installedG composition) (resetScoreControlsG composition)
-
-startJourney :: Composition row cell -> Time -> IO ()
-startJourney composition tempo = do
-  rewriteComposition composition StartG (const (return ()))
-    (const (Right (writtenSetG (writtenScoreG composition) False))) (resetScoreControlsG composition)
-  streamSetCPS stream tempo
-  streamSetCycle stream 0
-  where stream = compositionStreamG composition
 
 currentFollow :: Composition row cell -> (Time -> (Int,Int))
   -> (SetG row -> Time -> (Int,Int)) -> IO (Time -> (Int,Int))

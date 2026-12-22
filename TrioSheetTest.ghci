@@ -15,7 +15,7 @@ let source = unlines
        "instrument 3 $ \\sc -> s (lane sc ((!! 2) . snd))", "",
        "writeIORef transportRan True"]
 :}
-:cmd authoredScoreG ["A","B"] 3 4 "row" ("score","voices") source
+:cmd authoredScoreG ["A","B"] 3 4 "row" ("score","voices") ("section ","instrument ") source
 :{
 do
   ran <- readIORef transportRan

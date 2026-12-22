@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 -- A complete independent two-section, three-instrument composition.
 import qualified Performance as P
-import Groove (Phrase(..), lane, authoredScoreG)
+import Groove (Phrase(..), lane, authoredScoreG, authoredPlacementsG)
 import Sound.Tidal.Context
 import Control.Concurrent (readMVar)
 import Control.Exception (try, SomeException)
@@ -50,21 +50,28 @@ main = do
         , "instrument 2", "  $ \\score -> s (lane score ((!! 1) . snd))", ""
         , "instrument 3 $ \\score -> s (lane score ((!! 2) . snd))", "", "resetCycles"
         ]
-      compile = authoredScoreG ["A","B"] 3 4 "row" ("sheet","voices")
+      compile = authoredScoreG ["A","B"] 3 4 "row" ("sheet","voices") ("section ","instrument ")
   generated <- compile source
   assert "passive parser compiles two rows and three voices"
-    (all (`L.isInfixOf` generated) ["row \"A\"", "row \"B\"", "[writtenSection1,writtenSection2]", "[writtenInstrument1,writtenInstrument2,writtenInstrument3]"]
+    (all (`L.isInfixOf` generated) ["row \"A\"", "row \"B\"", "[sheetSection1,sheetSection2]", "[voicesInstrument1,voicesInstrument2,voicesInstrument3]"]
       && all (not . (`L.isInfixOf` generated)) ["setcps","resetCycles"])
-  reject (void (authoredScoreG ["B","A"] 3 4 "row" ("sheet","voices") source))
-  reject (void (authoredScoreG ["A","B"] 2 4 "row" ("sheet","voices") source))
+  reject (void (authoredScoreG ["B","A"] 3 4 "row" ("sheet","voices") ("section ","instrument ") source))
+  reject (void (authoredScoreG ["A","B"] 2 4 "row" ("sheet","voices") ("section ","instrument ") source))
+  other <- authoredScoreG ["A","B"] 3 4 "row" ("other","parts") ("section ","instrument ") source
+  assert "sheet bindings are independent" ("otherSection1" `L.isInfixOf` other && "partsInstrument1" `L.isInfixOf` other &&
+    all (not . (`L.isInfixOf` other)) ["sheetSection1","voicesInstrument1"])
+  let parent = authoredPlacementsG ["Intro","Finale"] "placements"
+  reject (void (parent "section \"Intro\" (at 0 0)"))
+  reject (void (parent "section \"Finale\" (at 0 1)\n\nsection \"Intro\" (at 8 0)"))
   tidal <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
   let spec = P.ScoreSpec fst row (map s . snd) [0]
-      render = P.renderPhrase voices
-  trio <- P.newComposition tidal spec sheet voices render (const (return ()))
-  let section = P.section trio
-      instrument = P.instrument trio
-      loopSection = P.loopSection trio
-      returnToScore = P.returnToScore trio
+      movements = [P.Movement "Trio" 0 spec sheet voices]
+      render = P.renderPhrase movements
+  trio <- P.newComposition tidal movements [] render (const (return ()))
+  let section = P.childSection trio 0
+      instrument = P.instrument trio 0
+      loopSection = P.loopSection trio 0
+      returnToScore = P.returnToScore trio 0
       tracks = readMVar (sPMapMV tidal)
       d2 = streamReplace tidal "2"
       d16 = streamReplace tidal "16"
@@ -100,7 +107,7 @@ main = do
   returnToScore
   expect "return to full edited score" 0 [1,1,1]
   expect "edited B retained" 4 [3,2,4]
-  P.restoreWritten trio
+  P.restoreWritten trio 0
   expect "original B restored" 4 [2,0,4]
   hits 0 "16" >>= assert "restore leaves native d16" . (==5)
   -- Exercise the cross-section dependency as a live-edited instrument and
@@ -108,13 +115,13 @@ main = do
   let rejectCrossEdit session = do
         (identityBefore,before) <- P.scoreSnapshotG tidal
         activeBefore <- readMVar (P.installedG session)
-        reject (P.section session "A" ["bd*2","cp","hh"])
+        reject (P.childSection session 0 "A" ["bd*2","cp","hh"])
         activeAfter <- readMVar (P.installedG session)
         (identityAfter,afterEdit) <- P.scoreSnapshotG tidal
         let onsets live = [maybe [] (P.onsetsG M.empty t . psPattern) (M.lookup i live)
                           | t <- [0,6], i <- ["1","2","3"]]
             scoreHits active = case active of
-              Just (P.InstalledScore _ _ set) -> length (queryArc (lane (P.scoreG set) (head . snd)) (Arc 0 1))
+              Just (P.InstalledScore _ _ set) -> length (queryArc (lane (P.scoresG set M.! 0) (head . snd)) (Arc 0 1))
               Nothing -> 0
         assert "failed cross-section edit preserves score" (scoreHits activeBefore == 1 && scoreHits activeAfter == 1)
         assert "failed cross-section edit preserves playback" (identityBefore == identityAfter && onsets before == onsets afterEdit)
@@ -122,12 +129,62 @@ main = do
   rejectCrossEdit trio
   P.hush trio
   let guardedVoices = take 2 voices ++ [crossSectionVoice]
-  guarded <- P.newComposition tidal spec sheet guardedVoices (P.renderPhrase guardedVoices) (const (return ()))
-  mapM_ (uncurry (P.instrument guarded)) (zip [1..] voices)
+  let guardedMovements = [P.Movement "Trio" 0 spec sheet guardedVoices]
+  guarded <- P.newComposition tidal guardedMovements [] (P.renderPhrase guardedMovements) (const (return ()))
+  mapM_ (uncurry (P.instrument guarded 0)) (zip [1..] voices)
   streamReplace tidal "3" silence
   rejectCrossEdit guarded
   P.hush guarded
   after <- tracks
   cleared <- readMVar (P.installedG guarded)
   assert "hush clears tracks and ownership" (M.null after && maybe True (const False) cleared)
-  putStrLn "Independent trio: passive load, edits, loop, native takeover, rejoin, restore and hush passed"
+  -- Reuse the same three-instrument renderer for a nested score.
+  let second = Phrase 4 [("C",["bd*5","cp*6","hh*7"]),("D",["bd*8","cp*9","hh*10"])]
+      nestedMovements = [P.Movement "Intro" 0 spec sheet voices, P.Movement "Finale" 127 spec second voices]
+      nestedWritten = [("Intro",P.at 0 0),("Finale",P.stagger [8,10,12] 20 1)]
+  reject (void (P.newComposition tidal nestedMovements [("Intro",P.only 0 0 8 0)]
+    (P.renderPhrase nestedMovements) (const (return ()))))
+  nested <- P.newComposition tidal nestedMovements nestedWritten (P.renderPhrase nestedMovements) (const (return ()))
+  P.placementSection nested 0 "Finale" (P.stagger [8,10,12] 20 1)
+  expect "nested stagger first edge" 8 [5,1,1]
+  expect "nested stagger second edge" 10 [5,6,1]
+  expect "nested stagger last edge" 12 [8,9,10]
+  expect "nested finite endpoint" 20 [0,0,0]
+  P.placementSection nested 0 "Intro" (P.at 1 0)
+  P.placementSection nested 0 "Finale" (P.stagger [9,11,13] 20 1)
+  expect "independent parent edit retains first entrance" 0 [0,0,0]
+  expect "later parent edit" 9 [5,1,1]
+  d2 silence
+  P.childSection nested 1 "C" ["bd*3","cp*4","hh*2"]
+  expect "child edit changes nested playback, preserving native silence" 11 [3,0,1]
+  P.instrument nested 1 2 (voices !! 1)
+  expect "rejoin uses latest child" 11 [3,4,1]
+  snapshot <- P.identityG tidal
+  reject (P.placementSection nested 0 "Finale" (P.stagger [8,10] 20 1))
+  reject (P.placementSection nested 0 "Finale" (P.stagger [8,10,12] 7 1))
+  reject (P.placementSection nested 0 "Missing" (P.at 0 0))
+  reject (P.childSection nested 1 "C" ["bd",error "bad nested cell","hh"])
+  afterRejected <- P.identityG tidal
+  assert "malformed nested edits preserve identity" (snapshot==afterRejected)
+  expect "malformed nested edits preserve latest score" 11 [3,4,1]
+  -- The new end includes cycle 23, outside both the local preview and original parent.
+  let delayed bad score = Pattern (\st ->
+        if bad && start (arc st) < 24 && stop (arc st) > 23
+        then error "late dependency" else query (head voices score) st) Nothing Nothing
+      dependent score@(Phrase _ rows) =
+        delayed (length (queryArc (head (snd (head rows))) (Arc 0 1)) == 2) score
+  P.placementSection nested 0 "Finale" (P.stagger [9,11,13] 26 1)
+  reject (P.instrument nested 1 1 (delayed True))
+  P.instrument nested 1 1 dependent
+  streamReplace tidal "1" silence
+  beforeLate <- P.identityG tidal
+  reject (P.childSection nested 1 "C" ["bd*2","cp","hh"])
+  afterLate <- P.identityG tidal
+  assert "late error behind native silence leaves stream intact" (beforeLate==afterLate)
+  P.instrument nested 1 1 dependent
+  expect "rejoin uses uncorrupted score" 17 [3,4,2]
+  P.hush nested
+  P.instrument nested 1 2 (voices !! 1)
+  expect "independent finale rehearsal after hush" 0 [0,6,0]
+  P.hush nested
+  putStrLn "Independent trio: passive load, edits, loop, native takeover, rejoin, restore, nested placements and hush passed"

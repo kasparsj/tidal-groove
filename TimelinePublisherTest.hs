@@ -62,7 +62,7 @@ main = do
       initial <- P.identityG stream
       installed <- P.newInstalledG
       gate <- newIORef Nothing
-      let install = P.rewriteTrackedG stream installed 2 (initial,()) P.StartG (const [silence,silence]) (const (return ())) Right (const (return ()))
+      let install = P.rewriteTrackedG stream installed 2 (initial,()) (const P.StartG) (const [silence,silence]) (const (return ())) Right (const (return ()))
           sample _ now _ _ _ = gateFrame gate now $ Frame [45,90] False [Row i [(0,3,"Opening"),(3,8,"Middle"),(8,13,"End")] [] [] (0,0,False) "score" | i <- [1,2]]
             [("Anchor",0,0)] (replicate 2 [(0,3,0),(3,8,0),(8,13,0)]) descriptor loop
       calls <- newIORef ([] :: [[Int]])

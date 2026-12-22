@@ -87,7 +87,7 @@ main = do
   assert "no targets" (null (sCxs stream))
   initial <- P.identityG stream
   installed <- P.newInstalledG
-  P.rewriteTrackedG stream installed 8 (initial,M.empty) P.StartG (const tracks) (const (return ())) (const (Right M.empty)) (resetControlsG voicePolicy)
+  P.rewriteTrackedG stream installed 8 (initial,M.empty) (const P.StartG) (const tracks) (const (return ())) (const (Right M.empty)) (resetControlsG voicePolicy)
   Just score@(P.InstalledScore _ playMap _) <- readMVar installed
   active <- P.identityG stream
   let frames vs t = P.trackFramesG (A.positions composition) tracks t vs playMap
@@ -133,7 +133,7 @@ main = do
   assert "reset and stop" (events 2 restored 1 == events 2 M.empty 1 && count 8 restored 1 == 0)
   let render edits = [A.mappedLaneWith composition (M.map A.Override (M.mapKeys ((,) 1) edits))
                        (A.scheduled composition) i | i <- [1..8]]
-      rewrite change reset = P.rewriteTrackedG stream installed 8 (initial,M.empty) P.FollowG render (P.validatePatternsG [Arc 0 8] . M.elems) (Right . change) reset
+      rewrite change reset = P.rewriteTrackedG stream installed 8 (initial,M.empty) (const P.FollowG) render (P.validatePatternsG [Arc 0 8] . M.elems) (Right . change) reset
       apply i p = rewrite (M.insert i p) (const (return ()))
       readInstalled = readMVar (sPMapMV stream)
       played pm vs t i = P.onsetsG vs t (psPattern (pm M.! show i))
@@ -175,7 +175,7 @@ main = do
     (and [original fullyRestored restoredControls t i | i <- [1..8], t <- [0..8]]
       && controlValuesG voicePolicy 2 (st 2 restoredControls) !! 8 == 64)
   -- A foreign replacement can arrive while a host is preparing its preview.
-  raced <- try (P.rewriteTrackedG stream installed 8 (initial,M.empty) P.FollowG render
+  raced <- try (P.rewriteTrackedG stream installed 8 (initial,M.empty) (const P.FollowG) render
     (\_ -> streamReplace stream "1" (s "raw")) Right (const (return ()))) :: IO (Either IOException ())
   assert "commit checks identity again after preview" (invalid raced)
   streamReplace stream "1" (s "raw")
@@ -216,7 +216,7 @@ main = do
   globalError <- try (rewrite id (const (return ()))) :: IO (Either IOException ())
   assert "global transform rejects tracked edit" (invalid globalError)
   streamAll stream id
-  P.rewriteTrackedG stream installed 8 (initial,M.empty) (P.ClaimG 1) render (const (return ())) (Right . M.delete 1) (const (return ()))
+  P.rewriteTrackedG stream installed 8 (initial,M.empty) (const (P.ClaimG 1)) render (const (return ())) (Right . M.delete 1) (const (return ()))
   rejoined <- readInstalled
   assert "explicit instrument claim rejoins score and leaves track sixteen"
     (original rejoined M.empty 5 1 && length (played rejoined M.empty 5 16)==3)
