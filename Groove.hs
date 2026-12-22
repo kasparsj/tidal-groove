@@ -20,3 +20,13 @@ setI = streamSetI
 
 controlled :: Pattern Double -> Pattern Int -> ControlPattern -> ControlPattern
 controlled level pitch p = p # gain level # n (fromIntegral <$> pitch)
+
+-- Match the editor's Evaluate Paragraph operation.
+paragraphsG :: [String] -> [[String]]
+paragraphsG [] = []
+paragraphsG rows =
+  let (block, rest) = break (all (`elem` [' ', '\t', '\r'])) rows
+  in (if null block then [] else [block]) ++ paragraphsG (drop 1 rest)
+
+tidalBlocks :: [String] -> [String]
+tidalBlocks = concatMap (\block -> [":{"] ++ block ++ [":}"]) . paragraphsG

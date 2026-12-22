@@ -128,8 +128,8 @@ data VoicePolicy = VoicePolicy
 
 controllerVoicesG :: VoicePolicy -> [Int]
 controllerVoicesG policy
-  | length ids == 8 && length (nub ids) == 8 = ids
-  | otherwise = error "Groove requires eight distinct controller voice IDs"
+  | length ids <= 8 && length (nub ids) == length ids = ids
+  | otherwise = error "Groove accepts up to eight distinct controller voice IDs"
   where ids = voiceIdsG policy
 
 voiceKeyG :: String -> Int -> String
@@ -175,8 +175,8 @@ setControlG policy stream i v
   | i == 5 = integer "displace" (round ((densityFromCC v-1)*8))
   | i == 6 = float "fill" unit
   | i == 7 = float "accent" unit
-  | i >= 8 && i < 16 = float (voiceKeyG "density" (controllerVoicesG policy !! (i-8))) (densityFromCC v)
-  | i >= 16 && i < 24 = integer (voiceKeyG "factor" (controllerVoicesG policy !! (i-16))) (v `div` 32)
+  | i >= 8 && i < 8 + length (controllerVoicesG policy) = float (voiceKeyG "density" (controllerVoicesG policy !! (i-8))) (densityFromCC v)
+  | i >= 16 && i < 16 + length (controllerVoicesG policy) = integer (voiceKeyG "factor" (controllerVoicesG policy !! (i-16))) (v `div` 32)
   | i == 24 && v == 127 = resetControlsG policy stream
   | otherwise = pure ()
   where
@@ -198,9 +198,10 @@ controlValuesG policy t state =
   , if (integer "relation") == 1 then 127 else 0
   , densityToCC (1 + fromIntegral (integer "displace")/8)
   , unit "fill", unit "accent"
-  ] ++ map (density . voiceKeyG "density") (controllerVoicesG policy)
-    ++ map ((\i -> 32 * max 0 (min 3 i)) . integer . voiceKeyG "factor") (controllerVoicesG policy)
-  where st = state {arc=Arc (sam t) (sam t)}
+  ] ++ pad 64 (map (density . voiceKeyG "density") (controllerVoicesG policy))
+    ++ pad 0 (map ((\i -> 32 * max 0 (min 3 i)) . integer . voiceKeyG "factor") (controllerVoicesG policy))
+  where pad v xs = take 8 (xs ++ repeat v)
+        st = state {arc=Arc (sam t) (sam t)}
         unit key = round (127 * unitG (sampleFloatG 0 key st))
         density key = densityToCC (sampleFloatG 1 key st)
         integer key = sampleIntG 0 key st

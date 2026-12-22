@@ -1,0 +1,22 @@
+-- Intro: compose patterns in one paragraph; apply individual instruments.
+movement "trio" "Trio" 0 4 trioName trioRow trioRaw
+
+inMovement trio $
+  section "A" [Beat "bd", Clap "cp", Hat "hh"]
+
+inMovement trio $
+  section "B" [Beat "bd*2", Clap "~", Hat "hh*4"]
+
+inMovement trio $
+  instrument 1 $ \score -> s (lane score beat)
+
+inMovement trio $
+  instrument 2 $ \score -> s (lane score clap)
+
+inMovement trio $
+  instrument 3 $ \score -> s (lane score hat)
+
+-- Native takeover (can be evaluated before or after openScore)
+d2 silence
+
+-- Re-evaluate instrument 2 above to explicitly follow the latest score.

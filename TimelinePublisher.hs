@@ -1,12 +1,15 @@
-{-# LANGUAGE TemplateHaskell, ForeignFunctionInterface #-}
+{-# LANGUAGE TemplateHaskell, ForeignFunctionInterface, ExistentialQuantification #-}
 -- Transport and publication for composition-defined Groove arrangements.
 module TimelinePublisher
   ( Descriptor(..), Frame(..), Row(..), Publisher
   , newPublisher, stopPublisher, startPublisher, seekCycle, localCycle, scheduleSeekIfIdle
+  , Publication(..), withPublicationG, compositionFrameG, applyControlsG
   ) where
 
 import Sound.Tidal.Context hiding (array, when, mask)
 import qualified Performance as P
+import Variation (VoicePolicy, xy, liveMove, resetControlsG)
+import qualified Data.Map.Strict as M
 import qualified Control.Concurrent as CC
 import Control.DeepSeq (force)
 import Control.Exception (evaluate, finally, fromException, bracketOnError, onException, try, SomeException, mask, mask_, AsyncException(ThreadKilled), SomeAsyncException, catch, throwIO)
@@ -18,6 +21,7 @@ import System.Timeout (timeout)
 import qualified Data.Set as Set
 import qualified Data.ByteString.Char8 as B
 import Data.IORef
+import System.Mem.StableName (StableName, eqStableName)
 import Data.Maybe (catMaybes)
 import Data.Word (Word64)
 import qualified Data.List as L
@@ -41,6 +45,34 @@ data Descriptor = Descriptor String Int Bool [String] [String]
   deriving (Eq, Show)
 data Row = Row Int [(Int,Int,String)] [Double] [Double] (Int,Int,Bool) String
 data Frame = Frame [Int] Bool [Row] [(String,Int,Int)] [[(Int,Int,Int)]] Descriptor (Maybe (Int,Int))
+
+-- Sample shared feedback and ownership from the publisher's coherent snapshot.
+-- Only the musical scheduling, windows, positions and written reference
+-- patterns come from the composition.
+compositionFrameG :: VoicePolicy -> (Time -> (Int,Int))
+  -> (Time -> State -> Int -> (Int,Int,Bool)) -> [ControlPattern]
+  -> (Int -> [(Int,Int,String)]) -> [(String,Int,Int)] -> [[(Int,Int,Int)]]
+  -> (Descriptor,Maybe (Int,Int)) -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame
+compositionFrameG policy follow positions references windows anchors runs (descriptor,loop) now vs tracks following =
+  Frame (P.feedbackG policy follow t state) (xy (liveMove state) /= Nothing)
+    (map row (P.trackFramesG positions references now vs tracks)) anchors runs descriptor loop
+  where
+    t = sam now
+    state = State (Arc t t) vs
+    status i | M.member (show i) following = "score"
+             | M.member (show i) tracks = "native"
+             | otherwise = "off"
+    row r =
+      let i = P.trackNumberG r
+          owner = status i
+          position = if owner == "score" then P.trackPositionG r else (-1,-1,False)
+      in Row i (windows i) (P.writtenStepsG r) (P.performedStepsG r) position owner
+
+applyControlsG :: VoicePolicy -> Stream -> [Int] -> IO ()
+applyControlsG policy stream values = case values of
+  [x,y] -> P.padG stream (pure (fromIntegral x/127)) (pure (fromIntegral y/127))
+  [] -> resetControlsG policy stream
+  _ -> return ()
 
 bounds :: Descriptor -> Maybe (Int,Int) -> Maybe (Int,Int)
 bounds (Descriptor _ len repeating _ _) loop
@@ -213,12 +245,33 @@ refreshCapability stream cell = CC.modifyMVar cell $ \(before,epoch) -> do
 
 data Lease = Lease String String Integer Word64 FileStatus Worker Capability
 
-startPublisher :: Publisher -> Stream -> Stream
-  -> CC.MVar (Maybe (P.InstalledScore a)) -> Int
-  -> (a -> Time -> ValueMap -> PlayMap -> Frame)
+-- Sample and consume the current composition while its edit lock is held.
+data Publication = forall a. Publication
+  (P.InstalledScore a)
+  (a -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame)
+  (a -> (Descriptor,Maybe (Int,Int)))
+  (Stream -> [Int] -> IO ())
+
+data ScoreName = forall a. ScoreName (StableName a)
+instance Eq ScoreName where
+  ScoreName a == ScoreName b = eqStableName a b
+
+withPublicationG :: CC.MVar (Maybe (P.InstalledScore a))
+  -> (a -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame)
   -> (a -> (Descriptor,Maybe (Int,Int)))
-  -> (Stream -> [Int] -> IO ()) -> IO ()
-startPublisher publisher expected attached installed lanes sampleFrame transport apply =
+  -> (Stream -> [Int] -> IO ()) -> (Maybe Publication -> IO ()) -> IO Bool
+withPublicationG installed sampleFrame transport apply use = mask $ \restore -> do
+  active <- CC.tryTakeMVar installed
+  case active of
+    Nothing -> return False
+    Just value -> do
+      restore (use (fmap (\score -> Publication score sampleFrame transport apply) value))
+        `finally` CC.putMVar installed value
+      return True
+
+startPublisher :: Publisher -> Stream -> Stream
+  -> ((Maybe Publication -> IO ()) -> IO Bool) -> IO ()
+startPublisher publisher expected attached acquire =
   CC.modifyMVar_ publisher $ \previous -> do
     unless (P.sameStreamG expected attached &&
             Clock.rAction (sClockRef expected)==Clock.rAction (sClockRef attached) &&
@@ -325,11 +378,11 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
           prev <- newIORef (Nothing,0 :: Integer)
           lastPublished <- newIORef Nothing
           pendingSince <- newIORef Nothing
-          let serialFor score = do
-                name <- P.stableG score
+          let serialFor score current = do
+                name <- ScoreName <$> P.stableG score
                 (previousName,serial) <- readIORef prev
-                if previousName==Just name then return serial else do
-                  writeIORef prev (Just name,serial+1)
+                if previousName==Just (name,current) then return serial else do
+                  writeIORef prev (Just (name,current),serial+1)
                   return (serial+1)
               generation epoch serial = show (epoch :: Integer) ++ ":" ++ show serial
               withdraw = do
@@ -360,7 +413,7 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                 forM_ input $ \(raw,stat,_) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
                   Just (token,gen,_) | token==session -> result session gen stat "rejected"
                   _ -> return ()
-              consume epoch serial ident set = do
+              consume apply transport epoch serial ident set = do
                 input <- takeCommand
                 forM_ input $ \(raw,stat,observed) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
                   Just (token,gen,values) | token==session && gen==generation epoch serial -> do
@@ -401,14 +454,15 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                 when (maybe True (\(_,t) -> now-t>=leaseTime) frame) (cleanup ["arrangement.json"])
               publish active = do
                 allowed <- authorized session
-                identityResult <- timeout 250000 (P.identityG expected)
+                identityResult <- timeout 250000 (P.scoreSnapshotG expected)
                 case (identityResult,active) of
-                  (Just current,Just score@(P.InstalledScore ident tracks set)) | allowed && P.activeScoreG lanes current score -> do
-                    serial <- serialFor score
+                  (Just (current,tracks),Just (Publication score@(P.InstalledScore installedIdent claimedTracks set) sampleFrame transport apply)) | allowed && snd current == snd installedIdent -> do
+                    following <- P.followingTracksG claimedTracks tracks
+                    serial <- serialFor score current
                     -- The dispatch owns its own deadline. Never interrupt it
                     -- using the sampling timeout after claiming a command.
                     (_,epoch) <- refreshCapability expected capability
-                    consume epoch serial ident set
+                    consume apply transport epoch serial current set
                     (_,sampleEpoch) <- refreshCapability expected capability
                     let gen = generation sampleEpoch serial
                     sampled <- getMonotonicTimeNSec
@@ -416,13 +470,13 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                       now <- streamGetNow expected
                       vs <- P.readGState expected
                       stamp <- floor . (*1000) <$> getPOSIXTime
-                      raw <- evaluate (force (encode session stamp now gen (sampleFrame set now vs tracks)))
+                      raw <- evaluate (force (encode session stamp now gen (sampleFrame set now vs tracks following)))
                       identity <- P.identityG expected
                       return (raw,identity)
                     stillAllowed <- authorized session
                     (_,liveEpoch) <- refreshCapability expected capability
                     case snapshot of
-                      Just (raw,identity) | identity==ident && stillAllowed ->
+                      Just (raw,identity) | identity==current && stillAllowed ->
                         if liveEpoch==sampleEpoch then do
                           atomicWrite owned framePath raw
                           writeIORef lastPublished (Just (gen,sampled))
@@ -439,11 +493,8 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
             -- Acquire the tracker without waiting. Release it even when the
             -- listener cancels this sampler. Identity and snapshot reads have
             -- their own bounds so no timeout can erase an already claimed result.
-            mask $ \restore -> do
-              active <- CC.tryTakeMVar installed
-              case active of
-                Nothing -> restore expireFrame
-                Just score -> restore (publish score) `finally` CC.putMVar installed score
+            acquired <- acquire publish
+            unless acquired expireFrame
             CC.threadDelay 125000
         start challenge counter stamp stat = mask_ $ do
           sessionNonce <- nonce

@@ -1,0 +1,21 @@
+-- Independent three-instrument composition, 8 cycles at 120 BPM.
+-- Open using :cmd openScore "directory"; loading is passive.
+
+data TrioCell = Beat (Pattern String) | Clap (Pattern String) | Hat (Pattern String)
+
+data TrioRow = TrioRow { trioName :: String, beat :: Pattern String, clap :: Pattern String, hat :: Pattern String }
+
+let trioRow name [Beat b,Clap c,Hat h] = Right (TrioRow name b c h)
+    trioRow _ _ = Left "Expected Beat, Clap, Hat in order"
+    trioRaw row = map s [beat row,clap row,hat row]
+    trioVoices = VoicePolicy [1,2,3] 1 [2,3] [1,2,3]
+
+compositionPolicy "Trio" ["Beat","Clap","Hat"] trioVoices defaultPolicyG plainFinishG firstFollowG
+
+setcps (120/60/4)
+
+resetCycles
+
+section "Trio" (at 0 trio)
+
+hush
