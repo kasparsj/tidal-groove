@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings, MultiParamTypeClasses, FlexibleInstances, TypeFamilies #-}
+{-# LANGUAGE OverloadedStrings #-}
 module Performance where
 
 import Sound.Tidal.Context hiding (mask)
@@ -183,7 +183,6 @@ data ScoreSpec row cell = ScoreSpec
   { sectionNameG :: row -> String
   , parseSectionG :: String -> [cell] -> Either String row
   , rawPatternsG :: row -> [ControlPattern]
-  , previewOffsetsG :: [Time]
   }
 
 data Movement row cell = Movement
@@ -259,25 +258,6 @@ scheduleG ar set t i = case rehearsalG set of
   Nothing -> A.scheduled ar t i
   Just key -> maybe (A.scheduledBand ar key t) ((A.bandBases ar !! key) +) (loopG set)
 
-renderPhrase :: [Movement row cell] -> SetG row -> [ControlPattern]
-renderPhrase movements set = case rehearsalG set of
-  Just key -> zipWith (\i p -> applyLoop key p # orbit (pure i)) [0..] (patterns key)
-  Nothing -> case windowsG lanes set of
-    Left err -> error err
-    Right windows -> case A.arrangement bands windows policy of
-      Left err -> error err
-      Right ar -> [A.mappedLane ar (A.scheduled ar) i # orbit (pure (i-1)) | i <- [1..lanes]]
-  where
-    lanes = length (movementVoicesG (head movements))
-    patterns key = map ($ scoresG set M.! key) (effectiveVoices key (movementVoicesG (movements !! key)) set)
-    bands = [A.Band (movementNameG m) (movementYG m) width (map (sectionNameG (movementSpecG m)) rows) (patterns key)
-            | (key,m) <- zip [0..] movements, let Phrase width rows = scoresG set M.! key]
-    policy = A.Policy (\_ _ _ -> False) (const id) (\_ _ -> False) (\_ _ _ _ -> False) (\_ _ p -> p)
-    applyLoop key p = case loopG set of
-      Nothing -> p
-      Just i -> let Phrase width _ = scoresG set M.! key
-                in timeLoop (pure width) (rotL (fromIntegral i * width) p)
-
 data Composition row cell = Composition
   { compositionStreamG :: Stream
   , installedG :: CC.MVar (Maybe (InstalledScore (SetG row)))
@@ -286,57 +266,86 @@ data Composition row cell = Composition
   , writtenPlacementsG :: [(String,Placement)]
   , renderScoreG :: SetG row -> [ControlPattern]
   , resetScoreControlsG :: Stream -> IO ()
+  , validateMetadataG :: SetG row -> IO ()
   }
 
 writtenReference :: Composition row cell -> SetG row -> [ControlPattern]
 writtenReference c set = renderScoreG c
   ((writtenSetG (movementsG c) (placementsG set) (rehearsalG set)) {loopG = loopG set})
 
-previewArcs :: ScoreSpec row cell -> Phrase row -> [Arc]
-previewArcs spec (Phrase width rows) =
-  [Arc offset (offset + width * fromIntegral (length rows)) | offset <- previewOffsetsG spec]
+-- Local phrase spans and every actual placement interval (plus neighbour
+-- cycles) are derived from the current authored score and parent placements.
+previewArcs :: Phrase row -> [Arc]
+previewArcs (Phrase width rows) = [Arc (-1) (width * fromIntegral (length rows)+1)]
 
--- Include the actual time range after a transition edit, plus neighbours.
 movementArcs :: Int -> [A.Window] -> [Arc]
-movementArcs key windows = case [(a,b) | A.Window a b j <- windows, j==key] of
-  [] -> []
-  spans -> [Arc (fromIntegral (minimum (map fst spans))-1)
-                (fromIntegral (maximum (map snd spans))+1)]
+movementArcs key windows =
+  mergeArcs [Arc (fromIntegral a-1) (fromIntegral b+1) | A.Window a b j <- windows, j==key]
+
+mergeArcs :: [Arc] -> [Arc]
+mergeArcs = foldr join [] . L.sortOn start
+  where join a [] = [a]
+        join a (b:rest) | stop a >= start b = join (Arc (start a) (max (stop a) (stop b))) rest
+                        | otherwise = a:b:rest
+
+validationWindows :: Composition row cell -> SetG row -> IO [A.Window]
+validationWindows c set = concat <$> either fail pure (windowsG (laneCountG c) set)
 
 editArcs :: Composition row cell -> SetG row -> Int -> IO [Arc]
 editArcs c set key = do
-  movement <- either fail pure (movementAt c key)
-  let local = [Arc (start a-1) (stop a+1) |
-               a <- previewArcs (movementSpecG movement) (scoresG set M.! key)]
-  case rehearsalG set of
-    Just _ -> return local
-    Nothing -> do
-      windows <- either fail pure (windowsG (laneCountG c) set)
-      return (L.nub (local ++ movementArcs key (concat windows)))
+  windows <- validationWindows c set
+  return (mergeArcs (previewArcs (scoresG set M.! key) ++ movementArcs key windows))
 
-newComposition :: Stream -> [Movement row cell] -> [(String,Placement)]
-  -> (SetG row -> [ControlPattern]) -> (Stream -> IO ()) -> IO (Composition row cell)
-newComposition stream movements placements render reset = do
+validateMovement :: Composition row cell -> SetG row -> Int -> IO ()
+validateMovement c set key = do
+  arcs <- editArcs c set key
+  movement <- either fail pure (movementAt c key)
+  let score@(Phrase _ rows) = scoresG set M.! key
+      spec = movementSpecG movement
+      voices = movementVoicesG movement ++ [voice | ((j,_),voice) <- M.toList (partsG set), j==key]
+  validatePatternsG arcs (concatMap (rawPatternsG spec) rows ++ map ($ score) voices)
+
+-- Validate the visible result independently of raw and composed source
+-- validation. Query the actual contiguous spans, not just boundaries.
+validateRendered :: Composition row cell -> SetG row -> IO ()
+validateRendered c set = do
+  windows <- validationWindows c set
+  let arcs = case rehearsalG set of
+        Just key -> previewArcs (scoresG set M.! key)
+        Nothing -> case [(a,b) | A.Window a b _ <- windows] of
+          [] -> []
+          spans -> [Arc (fromIntegral (minimum (map fst spans))-1)
+                        (fromIntegral (maximum (map snd spans))+1)]
+  validatePatternsG arcs (renderScoreG c set)
+
+
+newComposition :: Stream -> StreamIdentity -> [Movement row cell] -> [(String,Placement)]
+  -> (SetG row -> [ControlPattern]) -> (Stream -> IO ()) -> (SetG row -> IO ()) -> IO (Composition row cell)
+newComposition stream initial movements placements render reset metadata = do
   unless (not (null movements) && lanes > 0 &&
           all ((== lanes) . length . movementVoicesG) movements) (fail "Expected equal positive lane counts")
   let names = map movementNameG movements
   unless (all (not . null) names && length names == length (L.nub names)) (fail "Expected distinct movement names")
   mapM_ validateWritten movements
   _ <- either fail pure (windowsG lanes (writtenSetG movements placements Nothing))
-  initial <- identityG stream
   installed <- newInstalledG
-  return (Composition stream installed initial movements placements render reset)
+  let c = Composition stream installed initial movements placements render reset metadata
+      set = writtenSetG movements placements Nothing
+      candidates = set : [set {rehearsalG=Just key} | key <- [0..length movements-1]]
+  -- Check descriptor bounds before querying potentially oversized spans.
+  mapM_ (validateMetadataG c) candidates
+  mapM_ (validateMovement c set) [0..length movements-1]
+  mapM_ (validateRendered c) candidates
+  return c
   where
     lanes = length (movementVoicesG (head movements))
     validateWritten movement = do
       let spec = movementSpecG movement
-          score@(Phrase width rows) = movementScoreG movement
+          Phrase width rows = movementScoreG movement
           names = map (sectionNameG spec) rows
-          arcs = previewArcs spec score
-      unless (width > 0 && not (null rows) && not (null arcs)) (fail "Expected positive section width, sections and preview offsets")
+      unless (width > 0 && not (null rows)) (fail "Expected positive section width and sections")
       unless (length names == length (L.nub names) && all (not . null) names)
         (fail "Expected distinct nonempty section names")
-      validatePatternsG arcs (concatMap (rawPatternsG spec) rows ++ map ($ score) (movementVoicesG movement))
 
 laneCountG :: Composition row cell -> Int
 laneCountG = length . movementVoicesG . head . movementsG
@@ -364,15 +373,6 @@ ensureMovement key set
   | maybe True (==key) (rehearsalG set) = Right set
   | otherwise = Left "Hush before rehearsing another movement"
 
-class SectionInput cell value where
-  section :: Composition row cell -> Int -> String -> value -> IO ()
-
-instance (cell ~ value) => SectionInput cell [value] where
-  section = childSection
-
-instance SectionInput cell Placement where
-  section = placementSection
-
 childSection :: Composition row cell -> Int -> String -> [cell] -> IO ()
 childSection composition key name cells = do
   movement <- either fail pure (movementAt composition key)
@@ -387,9 +387,9 @@ childSection composition key name cells = do
       validate set = do
         arcs <- editArcs composition set key
         let score = scoresG set M.! key
-            composed = map ($ score) (movementVoicesG movement)
-            edited = map ($ score) [voice | ((j,_),voice) <- M.toList (partsG set), j==key]
-        validatePatternsG arcs (rawPatternsG spec row ++ composed ++ edited)
+            voices = movementVoicesG movement ++ [voice | ((j,_),voice) <- M.toList (partsG set), j==key]
+        validatePatternsG arcs (rawPatternsG spec row ++ map ($ score) voices)
+        validateRendered composition set
   rewriteComposition composition key (const FollowG) validate update (const (return ()))
 
 placementSection :: Composition row cell -> Int -> String -> Placement -> IO ()
@@ -404,16 +404,19 @@ placementSection c key name placement = do
         return set {placementsG = [(n,if n==name then placement else p) | (n,p) <- placements],
                     rehearsalG = Nothing, loopG = Nothing}
       validate set = do
-        ws <- either fail pure (windowsG (laneCountG c) set)
-        let windows = concat ws
-        mapM_ (validateMovement set windows) (zip [0..] (movementsG c))
-        let boundaries = L.nub [fromIntegral t | A.Window a b _ <- windows, t <- [a,b]]
-        validatePatternsG [Arc (t-1) (t+1) | t <- boundaries] (renderScoreG c set)
-      validateMovement set windows (movementKey,movement) = do
-        let score = scoresG set M.! movementKey
-            voices = movementVoicesG movement ++
-              [voice | ((j,_),voice) <- M.toList (partsG set), j==movementKey]
-        validatePatternsG (movementArcs movementKey windows) (map ($ score) voices)
+        validateMetadataG c set
+        let written = writtenSetG (movementsG c) (placementsG set) Nothing
+        mapM_ (\key -> do
+          validateMovement c set key
+          -- A changed row can hide delayed errors in the original written
+          -- columns or voices. Validate both versions over the new span,
+          -- reusing the source validation only for the identical Phrase.
+          currentName <- stableG (scoresG set M.! key)
+          writtenName <- stableG (scoresG written M.! key)
+          unless (currentName == writtenName) (validateMovement c written key)
+          ) [0..length (movementsG c)-1]
+        validateRendered c set
+        validateRendered c written
   rewriteComposition c key (\set -> maybe FollowG (const StartG) (rehearsalG set)) validate update (const (return ()))
 
 instrument :: Composition row cell -> Int -> Int -> (Phrase row -> ControlPattern) -> IO ()
@@ -423,14 +426,15 @@ instrument composition key i voice = do
   rewriteComposition composition key (const (ClaimG i))
     (\set -> do
       arcs <- editArcs composition set key
-      validatePatternsG arcs [voice (scoresG set M.! key)])
+      validatePatternsG arcs [voice (scoresG set M.! key)]
+      validateRendered composition set)
     (\set -> do
       current <- ensureMovement key set
       return current {partsG = M.insert (key,i) voice (partsG current)})
     (const (return ()))
 
 switchLoop :: Composition row cell -> Int -> Maybe Int -> IO ()
-switchLoop composition key index = rewriteComposition composition key (const FollowG) (const (return ()))
+switchLoop composition key index = rewriteComposition composition key (const FollowG) (\set -> validateMetadataG composition set >> validateRendered composition set)
   (\set -> if rehearsalG set == Just key then Right (set {loopG = index})
     else Left "Section loops are available only in the current movement rehearsal") (const (return ()))
 
@@ -443,7 +447,7 @@ returnToScore :: Composition row cell -> Int -> IO ()
 returnToScore composition key = switchLoop composition key Nothing
 
 restoreWritten :: Composition row cell -> Int -> IO ()
-restoreWritten composition key = rewriteComposition composition key (const FollowG) (const (return ()))
+restoreWritten composition key = rewriteComposition composition key (const FollowG) (\set -> validateMetadataG composition set >> validateRendered composition set)
   (Right . writtenSetG (movementsG composition) (writtenPlacementsG composition) . rehearsalG) (resetScoreControlsG composition)
 
 hush :: Composition row cell -> IO ()

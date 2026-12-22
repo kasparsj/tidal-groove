@@ -1,10 +1,149 @@
 # tidal-groove
 
-Haskell modules for writing and performing TidalCycles arrangements. Define a score as tracks, timed windows and phrase variations, then use live controls to change how the score plays.
+Reusable section-first TidalCycles scores, live editing, movement schedules,
+native takeover and Timeline publishing. The same vocabulary works for any
+composition, whether rehearsing one movement or performing a parent schedule.
 
-## Try it locally
+## Rehearse a score
 
-Use GHC 9.6.7 with Tidal 1.10.3 and tidal-core 1.10.2 available to GHC. Run these commands from the repository root. The examples and checks use pattern queries or streams with no audio targets, Link or control listener.
+Load the engine once alongside native Tidal. The independent [Trio score](examples/trio)
+uses only its own typed declarations and the generic vocabulary. In a normal
+boot with the engine installed, open it silently:
+
+```haskell
+:cmd openScore "path/to/tidal-groove/examples/trio"
+```
+
+Open [01-trio.tidal](examples/trio/01-trio.tidal), set the desired tempo
+explicitly in the parent and evaluate each paragraph you want. For example:
+
+```haskell
+within trio $
+  section "B" [Beat "bd", Clap "sn*3", Hat "hh*2"]
+
+within trio $
+  instrument 1 $ \score -> s (lane score beat)
+
+within trio $
+  instrument 2 $ \score -> s (lane score clap)
+
+d2 silence
+
+within trio $
+  section "B" [Beat "bd*3", Clap "sn*2", Hat "hh*4"]
+
+within trio $
+  instrument 2 $ \score -> s (lane score clap)
+```
+
+Each child paragraph has its own lexical movement handle. There is no
+current-tab or current-movement selector: jumping between movements with
+overlapping row names and instrument IDs is unambiguous. A section changes
+only its row and updates the current score followers. A native pattern,
+including native silence, remains independent until an instrument explicitly
+rejoins that lane using the latest score.
+
+```haskell
+within trio $ loopSection "B"
+
+within trio $ returnToScore
+
+within trio $ restoreWritten
+
+showAnchorsG trio
+
+hush
+```
+
+The loop and return preserve edits, controls and native ownership; neither
+moves the clock. Restore resets to the written score for followers and
+releases controls and loops. Hush clears all streams and score ownership;
+manual one-shots may have their own artist stop cues.
+
+## Author a composition
+
+A directory contains a parent `performance.tidal` and ordered numbered
+movement sheets (`01-name.tidal`, `02-name.tidal`, etc.). No artwork-specific
+engine or GHCi loader is required.
+
+In the parent, declare typed named row cells, a row record, a row parser
+returning `Either String row`, the raw patterns to validate, and a
+`compositionPolicy` paragraph. Write the actual expressions and typed
+declarations in these sheets, not in auxiliary bindings or duplicated
+schedules. `openScore` collects ordinary monomorphic `data` / `newtype` /
+`type` declarations and simple named `let` definitions at paragraph level;
+indent continuation lines under each `let`. Record fields and positional
+constructors may be used. The loader generates generation-scoped names for
+the typed declarations and exposes their original selectors, constructors
+and helpers only after validation. Functions must not shadow runtime and
+transport vocabulary or rely on declarations from a previous composition.
+Use qualified `A.` and `P.` for reusable engine callbacks as needed.
+
+Each movement declares its lexical handle, display name, MIDI Y coordinate,
+section width, row-label function, row parser and raw row validation function:
+
+```haskell
+movement "trio" "Trio" 0 4 trioName trioRow trioRaw
+```
+
+Follow it with named section paragraphs and numbered instrument paragraphs
+(as above). All movements use the same lane count. Names and section counts
+are discovered from the written paragraphs. The minimal independent parent
+policy is:
+
+```haskell
+compositionPolicy "Trio" ["Beat","Clap","Hat"] trioVoices defaultPolicyG plainFinishG firstFollowG
+```
+
+A policy may supply custom protected schedule/XY selection behavior, lane
+effects and a feedback anchor without replacing the engine renderer. The
+`Runtime` module defines these callbacks. Its publisher automatically
+derives lane labels, anchor widths, schedule runs and transport descriptions
+from the chosen score and current edits.
+
+Write exactly one bare parent section per movement in numbered order, with
+that movement's own handle:
+
+```haskell
+section "Opening" (at 0 opening)
+
+section "Middle" (stagger [16,18,14] 32 middle)
+
+section "Closing" (only 2 28 40 closing)
+```
+
+A later entrance truncates its predecessor on that lane; phrases retain
+absolute cycle phase. The first evaluated parent call activates the complete
+written schedule, and subsequent calls edit its individual placements.
+Evaluate an instrument after hush to rehearse just its movement. Tempo and
+optional reset are ordinary native Tidal commands; loading is passive and
+does not execute them, manual one-shots, controller gestures, or native
+patterns. Loading a new score while a score is installed requires hush.
+An invalid candidate or edit leaves the previous committed state and native
+tracks unchanged; a successful replacement invalidates old movement handles.
+
+## Engine startup and no-output tests
+
+Use GHC 9.6.7 with Tidal 1.10.3 and tidal-core 1.10.2 available to GHC. The
+following bootstrap shows the generic startup without an artwork or audio
+targets (from this repository's directory):
+
+```haskell
+:set -XOverloadedStrings
+:load Runtime.hs ScoreLoader.hs
+:module Prelude
+import Sound.Tidal.Context hiding (within)
+import Variation
+tidal <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
+:script ScoreRuntime.ghci
+:cmd openScore "examples/trio"
+```
+
+One boot-owned publisher is installed via `ScoreRuntime.ghci`, never one
+publisher per open composition. Run lifecycle tests under a disposable HOME
+(and point `GHC_ENVIRONMENT` to the intended existing package environment)
+to keep discovery artifacts separate from the artist's active session.
+Stop the test runtime with `Runtime.stopRuntime grooveRuntime`.
 
 ```sh
 runghc Example.hs
@@ -12,97 +151,20 @@ runghc Effects.hs
 runghc Check.hs
 runghc Reuse.hs
 runghc Trio.hs
-ghci -ignore-dot-ghci -v0 -ghci-script TrioSheetTest.ghci
+bash test-score-sheet.sh
+runghc RuntimeTest.hs
 runghc TimelinePublisherTest.hs
 ```
 
-[Example.hs](Example.hs) prints the hits in a phrase under different controls. [Reuse.hs](Reuse.hs) shows a complete two-track arrangement and checks how edits affect playback. [Trio.hs](Trio.hs) is an independent two-section, three-instrument composition using the same interactive score API as larger works.
+The Trio sheet gate resolves the caller's GHC package environment, invokes
+the real GHCi script under a fresh HOME, and rejects output other than its
+exact intentional diagnostic sequences and PASS marker. It deliberately
+attempts invalid candidate declarations, a free reference to a prior score
+alias, an invalid pattern and an active replacement; expect the labeled rejection
+diagnostics and the final PASS marker. It exercises both single-line and
+multiline score paragraphs, silent loading, failure isolation, explicit
+rejoin and stale-handle rejection.
 
-## Follow a score in Pulsar
-
-[TimelinePublisher.hs](TimelinePublisher.hs) publishes score data for [Pulsar Tidal Groove](https://github.com/kasparsj/pulsar-tidal-groove). A composition supplies its stream, musical windows, positions, anchors, written references and transport descriptor. `compositionFrameG` combines these with the shared control feedback, onset positions and score/native/off ownership from the publisher snapshot. Use `applyControlsG` for XY edits and control reset. Pass the session’s `installedG` tracker to `startPublisher` and stop the publisher when the session ends.
-
-[TimelinePublisherTest.hs](TimelinePublisherTest.hs) demonstrates registration and teardown using a synthetic score. See the [publisher requirements](https://github.com/kasparsj/pulsar-tidal-groove/blob/main/docs/boot-integration.md) and [protocol](https://github.com/kasparsj/pulsar-tidal-groove/blob/main/docs/arrangement.md) for supported package versions and the data format.
-
-## Write and edit a section-first score
-
-Declare a row vocabulary, a parser for a complete named row, a list of raw row patterns for validation, and the cycle offsets at which patterns should be previewed. A `Movement` contains a name, MIDI Y coordinate, `ScoreSpec`, written `Phrase` and ordered instruments. Give `Performance.newComposition` the ordered movements, parent placement references, renderer and control reset function.
-
-Start a GHCi session from the engine directory for this interactive software rehearsal. It uses stock Tidal and a no-target stream. Enter each multiline definition between the GHCi delimiters shown.
-
-```haskell
-:set -XOverloadedStrings
-:load Performance.hs
-import qualified Performance as P
-import Groove (Phrase(..), lane)
-import Sound.Tidal.Context
-tidal <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
-let d2 = streamReplace tidal "2"
-:{
-let row :: String -> [Pattern String] -> Either String (String,[Pattern String])
-    row name cells = if length cells == 3 then Right (name,cells) else Left "Expected three parts"
-    sheet :: Phrase (String,[Pattern String])
-    sheet = Phrase 4 [("A",["bd","cp","hh"]),("B",["bd*2","~","hh*4"])]
-    voices = [\score -> s (lane score ((!! i) . snd)) | i <- [0..2]]
-    spec = P.ScoreSpec fst row (map s . snd) [0]
-:}
-let movements = [P.Movement "Trio" 0 spec sheet voices]
-trio <- P.newComposition tidal movements [] (P.renderPhrase movements) (const (return ()))
-:{
-let section = P.childSection trio 0
-    instrument = P.instrument trio 0
-    loopSection = P.loopSection trio 0
-    returnToScore = P.returnToScore trio 0
-    restoreWritten = P.restoreWritten trio 0
-    hush = P.hush trio
-:}
-```
-
-Construction validates the written score and leaves the stream silent. Evaluate these paragraphs individually.
-
-```haskell
-section "B" ["bd","sn*3","hh*2"]
-
-instrument 1 $ \score -> s (lane score ((!! 0) . snd))
-
-instrument 2 $ \score -> s (lane score ((!! 1) . snd))
-
-instrument 3 $ \score -> s (lane score ((!! 2) . snd))
-
-d2 silence
-
-section "B" ["bd*3","sn*2","hh*4"]
-
-loopSection "B"
-
-instrument 2 $ \score -> s (lane score ((!! 1) . snd))
-
-returnToScore
-
-restoreWritten
-
-hush
-```
-
-- A section edit changes the named row and updates all current score followers. Any native track, including a native silence pattern, remains independent until its corresponding instrument paragraph is evaluated again.
-- An instrument receives the current complete score and explicitly reconnects its numbered lane. Edits are checked before applying. Loop and return preserve edits and ownership and leave the clock alone.
-- `restoreWritten` restores the authored score and instruments for current followers, resets controls and releases a loop. `hush` clears the stream and session ownership.
-- `Groove.authoredScoreG` generates passive GHCi bindings from a section-first sheet given the ordered section names, instrument count, section width, row parser name, desired score and voice binding names, the exact section and instrument paragraph prefixes, and source text. It compiles section and instrument paragraphs only, including multiline expressions. Transport and other paragraphs are skipped. Pass its resulting score and voice bindings to `newComposition` for validation before live edits.
-
-## Nest movements into a timed performance
-
-Define each movement with its own section and instrument paragraphs, using the same ordered lane IDs. For example, with three movements keyed zero through two:
-
-```haskell
-section "Opening" (P.at 0 0)
-
-section "Middle" (P.stagger [16,18,14] 32 1)
-
-section "Closing" (P.only 2 28 40 2)
-```
-
-`authoredPlacementsG` passively collects these parent paragraphs into a reference list. Use `P.section composition 0` with a polymorphic `SectionInput` constraint for a shared artist-facing section function. Bind `P.childSection composition key` and `P.instrument composition key` for explicitly scoped movements. Movement keys start at zero and lane IDs at one.
-
-Parent references determine entrance times, explicit final cutoffs and per-lane handovers. A later entrance truncates its predecessor on that lane. Phrases retain their absolute cycle phase across windows. The first evaluated parent call activates the complete written schedule with the evaluated change, and subsequent calls replace a single placement. Evaluate an instrument following hush to rehearse its movement independently. Tempo and clock are explicit Tidal commands.
-
-`windowsG` compiles and validates parent intervals. `scheduleG` resolves the current movement and loop or parent schedule. `renderPhrase` supports simple nested scores, and a custom renderer may use `Arrangement.arrangement`, `mappedLaneWith` and `positionsWith` for selected-anchor effects and protections. `effectiveVoices` resolves per-movement overrides, `writtenReference` renders authored material inside current placement windows, and `currentFollow` supplies live control feedback. A rejected edit preserves playback and claims. Parent startup leaves native lanes untouched; deliberate instrument evaluation reclaims its own lane.
+See the [publisher requirements](https://github.com/kasparsj/pulsar-tidal-groove/blob/main/docs/boot-integration.md)
+and [protocol](https://github.com/kasparsj/pulsar-tidal-groove/blob/main/docs/arrangement.md)
+for the supported package versions and the data format.

@@ -1,13 +1,20 @@
 {-# LANGUAGE OverloadedStrings #-}
 -- A complete independent two-section, three-instrument composition.
 import qualified Performance as P
-import Groove (Phrase(..), lane, authoredScoreG, authoredPlacementsG)
+import Groove (Phrase(..), lane)
+import qualified Runtime as R
+import ScoreLoader (scoreScriptG)
+import Variation (VoicePolicy(..))
 import Sound.Tidal.Context
 import Control.Concurrent (readMVar)
-import Control.Exception (try, SomeException)
+import Control.Exception (try, SomeException, bracket)
 import Control.Monad (unless, void)
 import qualified Data.List as L
 import qualified Data.Map.Strict as M
+import qualified System.Directory as D
+import System.Environment (getEnv,setEnv)
+import System.FilePath ((</>))
+import System.Posix.Temp (mkdtemp)
 
 type Row = (String, [Pattern String])
 
@@ -43,31 +50,73 @@ reject action = do
 
 main :: IO ()
 main = do
+  oldHome <- getEnv "HOME"
+  tmp <- D.getTemporaryDirectory >>= D.canonicalizePath
+  bracket (mkdtemp (tmp </> "trio-score-XXXXXX")) D.removeDirectoryRecursive $ \home ->
+    bracket (setEnv "HOME" home) (const (setEnv "HOME" oldHome)) $ \_ -> runTests
+
+runTests :: IO ()
+runTests = do
   let source = unlines
-        [ "setcps 1", "", "-- First section", "section \"A\" [\"bd\",\"cp\",\"hh\"]", ""
-        , "section \"B\"", "  [\"bd*2\",\"~\",\"hh*4\"]", ""
-        , "instrument 1 $ \\score -> s (lane score ((!! 0) . snd))", ""
-        , "instrument 2", "  $ \\score -> s (lane score ((!! 1) . snd))", ""
-        , "instrument 3 $ \\score -> s (lane score ((!! 2) . snd))", "", "resetCycles"
-        ]
-      compile = authoredScoreG ["A","B"] 3 4 "row" ("sheet","voices") ("section ","instrument ")
-  generated <- compile source
+        [ "movement \"trio\" \"Trio\" 0 4 fst row raw", "", "setcps 1", "", "-- First section"
+        , "within trio $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
+        , "within trio $", "  section \"B\"", "    [\"bd*2\",\"hh*4\",\"~\"]", ""
+        , "within trio $ instrument 1 $ \\score -> s (lane score ((!! 0) . snd))", ""
+        , "within trio $", "  instrument 2", "    $ \\score -> s (lane score ((!! 1) . snd))", ""
+        , "within trio $ instrument 3 $ \\score -> s (lane score ((!! 2) . snd))", "", "resetCycles" ]
+      parentDecls = unlines ["let fst = Prelude.fst","    row name cells = Right (name,cells)","    raw = map s . snd", ""
+        , "compositionPolicy \"Trio\" [\"Beat\",\"Hat\",\"Clap\"] voices defaultPolicyG plainFinishG firstFollowG", ""]
+      parent = parentDecls ++ "section \"Trio\" (at 0 trio)"
+      compile generation p src = scoreScriptG generation [] p [("01-trio.tidal",src)]
+      good = either error id (compile 1 parent source)
+      bad p src = either (const True) (const False) (compile 1 p src)
   assert "passive parser compiles two rows and three voices"
-    (all (`L.isInfixOf` generated) ["row \"A\"", "row \"B\"", "[sheetSection1,sheetSection2]", "[voicesInstrument1,voicesInstrument2,voicesInstrument3]"]
-      && all (not . (`L.isInfixOf` generated)) ["setcps","resetCycles"])
-  reject (void (authoredScoreG ["B","A"] 3 4 "row" ("sheet","voices") ("section ","instrument ") source))
-  reject (void (authoredScoreG ["A","B"] 2 4 "row" ("sheet","voices") ("section ","instrument ") source))
-  other <- authoredScoreG ["A","B"] 3 4 "row" ("other","parts") ("section ","instrument ") source
-  assert "sheet bindings are independent" ("otherSection1" `L.isInfixOf` other && "partsInstrument1" `L.isInfixOf` other &&
-    all (not . (`L.isInfixOf` other)) ["sheetSection1","voicesInstrument1"])
-  let parent = authoredPlacementsG ["Intro","Finale"] "placements"
-  reject (void (parent "section \"Intro\" (at 0 0)"))
-  reject (void (parent "section \"Finale\" (at 0 1)\n\nsection \"Intro\" (at 8 0)"))
+    (all (`L.isInfixOf` good) ["scoreCandidate1_row0_1", "scoreCandidate1_row0_2", "scoreCandidate1_voice0_1","scoreCandidate1_voice0_3"] &&
+      all (not . (`L.isInfixOf` good)) ["setcps","resetCycles"])
+  assert "fresh candidate definitions" ("scoreCandidate2_row0_1" `L.isInfixOf` either error id (compile 2 parent source))
+  assert "wrong lexical target" (bad parent (source ++ "\nwithin other $ section \"C\" [\"bd\"]\n"))
+  assert "duplicate section" (bad parent (source ++ "\nwithin trio $ section \"B\" [\"bd\"]\n"))
+  assert "missing/duplicate/malformed parent sections" (all (\p -> bad p source)
+    [parentDecls, parent++"\n\nsection \"Trio\" (at 0 trio)", parent++"\n\n  section", parentDecls++"section \"Trio\" (at 0 other)"])
+  let source2 = unlines
+        [ "movement \"other\" \"Other\" 127 4 fst row raw", ""
+        , "within other $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
+        , "within other $ instrument 1 $ \\sc -> s (lane sc ((!! 0) . snd))", ""
+        , "within other $ instrument 2 $ \\sc -> s (lane sc ((!! 1) . snd))", ""
+        , "within other $ instrument 3 $ \\sc -> s (lane sc ((!! 2) . snd))"]
+      firstPlace = "section \"Trio\" (at 0 trio)"
+      secondPlace = "section \"Other\" (at 8 other)"
+      placements a b = parentDecls ++ a ++ "\n\n" ++ b
+      two p = scoreScriptG 3 [] p [("01-trio.tidal",source),("02-other.tidal",source2)]
+      rejected = either (const True) (const False)
+  assert "overlapping names and lanes are independent" (not (rejected (two (placements firstPlace secondPlace))))
+  assert "numbered-order parent coverage enforced" (rejected (two (placements secondPlace firstPlace)))
+  assert "parent cannot omit second movement" (rejected (two (parentDecls++firstPlace)))
+  assert "parent cannot reference wrong child" (rejected (two (placements firstPlace "section \"Other\" (at 8 trio)")))
+  assert "stale names cannot resolve to old interactive bindings" ("scoreStaleCandidate3_voices" `L.isInfixOf` either error id (scoreScriptG 3 ["voices"] parent [("01-trio.tidal",source)]))
+  assert "reserved native binding rejected" (bad (parentDecls++"\nlet d2 = silence\n\n"++firstPlace) source)
+  assert "reject keyword, contextual name, wildcard and protected publication primitive" (all (\name ->
+    bad (parentDecls++"\nlet "++name++" = 1\n\n"++firstPlace) source) ["case","pattern","_","pure"])
+  assert "reject hidden top-level semicolon" (bad (parentDecls++"\nlet stagedDecl = (); d2 = True\n\n"++firstPlace) source)
+  assert "reject extra binders in outer LHS" (all (\lhs ->
+    bad (parentDecls++"\nlet "++lhs++"\n\n"++firstPlace) source)
+      ["stagedDecl@(d2, quiet) = (True, False)","x `d2` y = True","x == y = True","stagedDecl, d2 :: Bool"])
+  assert "reject unconsumed data/type continuation declaration" (bad (parentDecls++"\ntype Hidden = Int\nd2 = True\n\n"++firstPlace) source)
+  assert "reject movement handle in numeric placement argument" (bad (parentDecls++"section \"Trio\" (at trio trio)") source)
+  assert "allow ordinary numeric argument expression" (not (bad (parentDecls++"section \"Trio\" (at (1 + 2) trio)") source))
+  assert "internal candidate reference rejected" (bad (parentDecls++"\nlet stale = scoreCandidate1_beat\n\n"++firstPlace) source)
   tidal <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
-  let spec = P.ScoreSpec fst row (map s . snd) [0]
+  bracket (R.newRuntime tidal) R.stopRuntime (testRuntime tidal)
+
+testRuntime :: Stream -> R.Runtime -> IO ()
+testRuntime tidal runtime = do
+  let activate movements placements = do
+        token <- R.beginCandidate runtime
+        R.composition <$> R.activate runtime token movements placements "Trio" ["Beat","Hat","Clap"]
+          (VoicePolicy [1,2,3] 1 [2,3] [1,2,3]) R.defaultPolicyG R.plainFinishG R.firstFollowG
+      spec = P.ScoreSpec fst row (map s . snd)
       movements = [P.Movement "Trio" 0 spec sheet voices]
-      render = P.renderPhrase movements
-  trio <- P.newComposition tidal movements [] render (const (return ()))
+  trio <- activate movements [("Trio",P.at 0 0)]
   let section = P.childSection trio 0
       instrument = P.instrument trio 0
       loopSection = P.loopSection trio 0
@@ -130,7 +179,7 @@ main = do
   P.hush trio
   let guardedVoices = take 2 voices ++ [crossSectionVoice]
   let guardedMovements = [P.Movement "Trio" 0 spec sheet guardedVoices]
-  guarded <- P.newComposition tidal guardedMovements [] (P.renderPhrase guardedMovements) (const (return ()))
+  guarded <- activate guardedMovements [("Trio",P.at 0 0)]
   mapM_ (uncurry (P.instrument guarded 0)) (zip [1..] voices)
   streamReplace tidal "3" silence
   rejectCrossEdit guarded
@@ -142,9 +191,8 @@ main = do
   let second = Phrase 4 [("C",["bd*5","cp*6","hh*7"]),("D",["bd*8","cp*9","hh*10"])]
       nestedMovements = [P.Movement "Intro" 0 spec sheet voices, P.Movement "Finale" 127 spec second voices]
       nestedWritten = [("Intro",P.at 0 0),("Finale",P.stagger [8,10,12] 20 1)]
-  reject (void (P.newComposition tidal nestedMovements [("Intro",P.only 0 0 8 0)]
-    (P.renderPhrase nestedMovements) (const (return ()))))
-  nested <- P.newComposition tidal nestedMovements nestedWritten (P.renderPhrase nestedMovements) (const (return ()))
+  reject (void (activate nestedMovements [("Intro",P.only 0 0 8 0)]))
+  nested <- activate nestedMovements nestedWritten
   P.placementSection nested 0 "Finale" (P.stagger [8,10,12] 20 1)
   expect "nested stagger first edge" 8 [5,1,1]
   expect "nested stagger second edge" 10 [5,6,1]

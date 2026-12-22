@@ -1,9 +1,9 @@
-{-# LANGUAGE TemplateHaskell, ForeignFunctionInterface #-}
+{-# LANGUAGE TemplateHaskell, ForeignFunctionInterface, ExistentialQuantification #-}
 -- Transport and publication for composition-defined Groove arrangements.
 module TimelinePublisher
   ( Descriptor(..), Frame(..), Row(..), Publisher
   , newPublisher, stopPublisher, startPublisher, seekCycle, localCycle, scheduleSeekIfIdle
-  , compositionFrameG, applyControlsG
+  , Publication(..), withPublicationG, compositionFrameG, applyControlsG
   ) where
 
 import Sound.Tidal.Context hiding (array, when, mask)
@@ -21,6 +21,7 @@ import System.Timeout (timeout)
 import qualified Data.Set as Set
 import qualified Data.ByteString.Char8 as B
 import Data.IORef
+import System.Mem.StableName (StableName, eqStableName)
 import Data.Maybe (catMaybes)
 import Data.Word (Word64)
 import qualified Data.List as L
@@ -244,12 +245,33 @@ refreshCapability stream cell = CC.modifyMVar cell $ \(before,epoch) -> do
 
 data Lease = Lease String String Integer Word64 FileStatus Worker Capability
 
-startPublisher :: Publisher -> Stream -> Stream
-  -> CC.MVar (Maybe (P.InstalledScore a))
+-- Sample and consume the current composition while its edit lock is held.
+data Publication = forall a. Publication
+  (P.InstalledScore a)
+  (a -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame)
+  (a -> (Descriptor,Maybe (Int,Int)))
+  (Stream -> [Int] -> IO ())
+
+data ScoreName = forall a. ScoreName (StableName a)
+instance Eq ScoreName where
+  ScoreName a == ScoreName b = eqStableName a b
+
+withPublicationG :: CC.MVar (Maybe (P.InstalledScore a))
   -> (a -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame)
   -> (a -> (Descriptor,Maybe (Int,Int)))
-  -> (Stream -> [Int] -> IO ()) -> IO ()
-startPublisher publisher expected attached installed sampleFrame transport apply =
+  -> (Stream -> [Int] -> IO ()) -> (Maybe Publication -> IO ()) -> IO Bool
+withPublicationG installed sampleFrame transport apply use = mask $ \restore -> do
+  active <- CC.tryTakeMVar installed
+  case active of
+    Nothing -> return False
+    Just value -> do
+      restore (use (fmap (\score -> Publication score sampleFrame transport apply) value))
+        `finally` CC.putMVar installed value
+      return True
+
+startPublisher :: Publisher -> Stream -> Stream
+  -> ((Maybe Publication -> IO ()) -> IO Bool) -> IO ()
+startPublisher publisher expected attached acquire =
   CC.modifyMVar_ publisher $ \previous -> do
     unless (P.sameStreamG expected attached &&
             Clock.rAction (sClockRef expected)==Clock.rAction (sClockRef attached) &&
@@ -357,7 +379,7 @@ startPublisher publisher expected attached installed sampleFrame transport apply
           lastPublished <- newIORef Nothing
           pendingSince <- newIORef Nothing
           let serialFor score current = do
-                name <- P.stableG score
+                name <- ScoreName <$> P.stableG score
                 (previousName,serial) <- readIORef prev
                 if previousName==Just (name,current) then return serial else do
                   writeIORef prev (Just (name,current),serial+1)
@@ -391,7 +413,7 @@ startPublisher publisher expected attached installed sampleFrame transport apply
                 forM_ input $ \(raw,stat,_) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
                   Just (token,gen,_) | token==session -> result session gen stat "rejected"
                   _ -> return ()
-              consume epoch serial ident set = do
+              consume apply transport epoch serial ident set = do
                 input <- takeCommand
                 forM_ input $ \(raw,stat,observed) -> case readMaybe raw :: Maybe (String,String,[Integer]) of
                   Just (token,gen,values) | token==session && gen==generation epoch serial -> do
@@ -434,13 +456,13 @@ startPublisher publisher expected attached installed sampleFrame transport apply
                 allowed <- authorized session
                 identityResult <- timeout 250000 (P.scoreSnapshotG expected)
                 case (identityResult,active) of
-                  (Just (current,tracks),Just score@(P.InstalledScore installedIdent claimedTracks set)) | allowed && snd current == snd installedIdent -> do
+                  (Just (current,tracks),Just (Publication score@(P.InstalledScore installedIdent claimedTracks set) sampleFrame transport apply)) | allowed && snd current == snd installedIdent -> do
                     following <- P.followingTracksG claimedTracks tracks
                     serial <- serialFor score current
                     -- The dispatch owns its own deadline. Never interrupt it
                     -- using the sampling timeout after claiming a command.
                     (_,epoch) <- refreshCapability expected capability
-                    consume epoch serial current set
+                    consume apply transport epoch serial current set
                     (_,sampleEpoch) <- refreshCapability expected capability
                     let gen = generation sampleEpoch serial
                     sampled <- getMonotonicTimeNSec
@@ -471,11 +493,8 @@ startPublisher publisher expected attached installed sampleFrame transport apply
             -- Acquire the tracker without waiting. Release it even when the
             -- listener cancels this sampler. Identity and snapshot reads have
             -- their own bounds so no timeout can erase an already claimed result.
-            mask $ \restore -> do
-              active <- CC.tryTakeMVar installed
-              case active of
-                Nothing -> restore expireFrame
-                Just score -> restore (publish score) `finally` CC.putMVar installed score
+            acquired <- acquire publish
+            unless acquired expireFrame
             CC.threadDelay 125000
         start challenge counter stamp stat = mask_ $ do
           sessionNonce <- nonce

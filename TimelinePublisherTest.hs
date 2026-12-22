@@ -67,7 +67,7 @@ main = do
             [("Anchor",0,0)] (replicate 2 [(0,3,0),(3,8,0),(8,13,0)]) descriptor loop
       calls <- newIORef ([] :: [[Int]])
       publisher <- newPublisher
-      let start handle expected actual = startPublisher handle expected actual installed sample (const (descriptor,loop)) (\_ values -> modifyIORef' calls (++[values]))
+      let start handle expected actual = startPublisher handle expected actual (withPublicationG installed sample (const (descriptor,loop)) (\_ values -> modifyIORef' calls (++[values])))
       mismatch <- try (start publisher stream other) :: IO (Either IOException ())
       check "mismatched stream rejected" (either (const True) (const False) mismatch)
       baseline <- listThreads
