@@ -255,13 +255,13 @@ readHeader kind source = case reads source of
 child :: String -> [String] -> Either String (Either (String,String) (Int,String))
 child expected (prefix:expression) = do
   let (scope,rest) = break (=='$') prefix
-  unless (words scope==["within",expected] && not (null rest)) (Left ("Wrong movement scope: "++prefix++" (expected "++expected++")"))
+  unless (words scope==["inMovement",expected] && not (null rest)) (Left ("Wrong movement scope: "++prefix++" (expected "++expected++")"))
   let body = dropWhile isSpace (unlines (drop 1 rest:expression))
   case L.stripPrefix "section " body of
     Just expr -> Left <$> readHeader "child section" expr
     Nothing -> case L.stripPrefix "instrument " body of
       Just expr -> Right <$> readHeader "child instrument" expr
-      Nothing -> Left "A within paragraph must contain one section or instrument"
+      Nothing -> Left "An inMovement paragraph must contain one section or instrument"
 child _ _ = Left "Missing child paragraph"
 
 loadMovement :: (FilePath,String) -> Either String MovementSource
@@ -279,8 +279,8 @@ loadMovement (path,source) = do
                   all isValue [c,d,e] -> Right (v,n,c,d,e)
     _ -> Left "Expected Y coordinate, positive width, label, row parser and raw patterns"
   let unscoped = [hd | hd:_ <- blocks, any (`startsWith` hd) ["section","instrument"]]
-  unless (null unscoped) (Left "Child paragraph lacks explicit within movement scope")
-  children <- mapM (child handle) [b | b@(hd:_) <- blocks, startsWith "within" hd]
+  unless (null unscoped) (Left "Start each child paragraph with inMovement and its movement handle")
+  children <- mapM (child handle) [b | b@(hd:_) <- blocks, startsWith "inMovement" hd]
   let sections = [x | Left x <- children]
       instruments = [x | Right x <- children]
       names = map fst sections
@@ -326,7 +326,7 @@ scoreScriptG attempt stale parentSource files = do
     (Left "All movements must declare the same number of instruments")
   let parent = paragraphs parentSource
       other = concatMap (paragraphs . snd) files
-  unless (not (any (\b -> any (`startsWith` head b) ["within","instrument"]) parent))
+  unless (not (any (\b -> any (`startsWith` head b) ["inMovement","instrument"]) parent))
     (Left "The parent must use bare section placement paragraphs")
   policy <- one "Expected one compositionPolicy declaration"
     [unlines (rest:body) | hd:body <- parent, Just rest <- [L.stripPrefix "compositionPolicy " hd]]
@@ -338,7 +338,7 @@ scoreScriptG attempt stale parentSource files = do
   placements <- sequence (zipWith3 (placement handles) moves [0..] parentSections)
   (decls,aliases) <- declarations (parent++other)
   let declared = map aliasName aliases
-      reserved = ["tidal","grooveRuntime","scoreLoader","openScore","within","section","instrument","movement","compositionPolicy","at","stagger","only","hush","once","asap","first","list","p","mute","unmute","solo","unsolo","all","resetCycles","setcps","setI","setF","setS","setB","setR","seekCycle","loopSection","returnToScore","restoreWritten","showAnchorsG","gf","gi","padG","resetG","morphG","sweepG","alignG","spinG","accentsG","improvG","positionG","readGState","viewG","startControlBridgeG","pure","seq","return","id","map","either","error","undefined","fail","show","read","Prelude","Runtime","Loader","Groove","Phrase","Pattern","ControlPattern","VoicePolicy","State","Time","P","A","True","False","Just","Nothing","Left","Right","IO","Maybe","Either","String","Double","Int","Integer","Bool","Char","Ordering","LT","EQ","GT","Note","Arc","Event"]
+      reserved = ["tidal","grooveRuntime","scoreLoader","openScore","within","inMovement","section","instrument","movement","compositionPolicy","at","stagger","only","hush","once","asap","first","list","p","mute","unmute","solo","unsolo","all","resetCycles","setcps","setI","setF","setS","setB","setR","seekCycle","loopSection","returnToScore","restoreWritten","showAnchorsG","gf","gi","padG","resetG","morphG","sweepG","alignG","spinG","accentsG","improvG","positionG","readGState","viewG","startControlBridgeG","pure","seq","return","id","map","either","error","undefined","fail","show","read","Prelude","Runtime","Loader","Groove","Phrase","Pattern","ControlPattern","VoicePolicy","State","Time","P","A","True","False","Just","Nothing","Left","Right","IO","Maybe","Either","String","Double","Int","Integer","Bool","Char","Ordering","LT","EQ","GT","Note","Arc","Event"]
         ++ ["d"++show i | i <- [1..16 :: Int]]
       generated x = any (`L.isPrefixOf` x) ["scoreCandidate","ScoreCandidate","checkedscoreCandidate","CheckedScoreCandidate","scoreStaleCandidate","ScoreStaleCandidate"]
       protected x = x `elem` reserved || generated x

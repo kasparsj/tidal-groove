@@ -68,7 +68,7 @@ main = do
         badLabel <- R.beginCandidate runtime
         reject (installWith badLabel ms placements "Bad" [replicate 257 'x'] R.firstFollowG)
         tick >>= check "invalid metadata candidates preserve native identity" . (==before)
-        R.within h (section "A" (["bd"] :: [Pattern String]))
+        R.inMovement h (section "A" (["bd"] :: [Pattern String]))
         R.hush runtime
         native
         streamAll stream rev
@@ -77,11 +77,11 @@ main = do
         streamAll stream id
         c <- R.beginCandidate runtime
         second <- install c ms placements
-        reject (R.within h (section "A" (["hh"] :: [Pattern String])))
+        reject (R.inMovement h (section "A" (["hh"] :: [Pattern String])))
         reject (section "Example" savedPlacement :: IO ())
         let h2 = R.handle second 0
-        R.within h2 (section "A" (["hh*2"] :: [Pattern String]))
-        R.within h2 (R.instrument 1 (s . flip lane snd))
+        R.inMovement h2 (section "A" (["hh*2"] :: [Pattern String]))
+        R.inMovement h2 (R.instrument 1 (s . flip lane snd))
         tracks <- readMVar (sPMapMV stream)
         check "lexical child and instrument edit" (M.member "1" tracks && M.member "2" tracks)
         d <- R.beginCandidate runtime
@@ -91,8 +91,8 @@ main = do
         edited <- readMVar (sPMapMV stream)
         check "parent starts if scope is current" (M.member "1" edited)
         done <- newEmptyMVar
-        _ <- forkFinally (R.within h2 (section "A" (["hh*4"] :: [Pattern String]))) (putMVar done)
-        R.within h2 (R.instrument 1 (s . flip lane snd))
+        _ <- forkFinally (R.inMovement h2 (section "A" (["hh*4"] :: [Pattern String]))) (putMVar done)
+        R.inMovement h2 (R.instrument 1 (s . flip lane snd))
         outcome <- takeMVar done
         check "concurrent edit succeeds" (either (const False) (const True) outcome)
         final <- readMVar (sPMapMV stream)
@@ -100,7 +100,7 @@ main = do
         let guarded score = Pattern (\st ->
               if length (queryArc (lane score snd) (Arc 0 1)) == 3 && start (arc st)<6 && stop (arc st)>5
               then error "masked late dependency" else query (s (lane score snd)) st) Nothing Nothing
-        R.within h2 (R.instrument 1 guarded)
+        R.inMovement h2 (R.instrument 1 guarded)
         streamReplace stream "1" silence
         let comp = R.composition second
             snapshot = readMVar (P.installedG comp)
@@ -109,12 +109,12 @@ main = do
             scoreCount Nothing = 0
         saved <- tick
         savedClaims <- snapshot >>= P.stableG
-        reject (R.within h2 (section "A" (["hh*3"] :: [Pattern String])))
-        reject (R.within h2 (section "A" ([error "bad row"] :: [Pattern String])))
+        reject (R.inMovement h2 (section "A" (["hh*3"] :: [Pattern String])))
+        reject (R.inMovement h2 (section "A" ([error "bad row"] :: [Pattern String])))
         tick >>= check "rejected masked and malformed edits preserve native identity" . (==saved)
         snapshot >>= P.stableG >>= check "rejected edits preserve claims" . (==savedClaims)
         snapshot >>= check "rejected edits preserve score" . (==4) . scoreCount
-        R.within h2 (R.instrument 1 guarded)
+        R.inMovement h2 (R.instrument 1 guarded)
         rejoined <- readMVar (sPMapMV stream)
         check "rejoin uses uncorrupted score" (maybe False ((==4) . length . P.onsetsG M.empty 2 . psPattern) (M.lookup "1" rejoined))
         R.hush runtime
@@ -133,7 +133,7 @@ main = do
         masked <- install e [maskedMovement] [("Masked",P.only 1 2 6 0)]
         let maskedHandle = R.handle masked 0
             maskedInstalled = P.installedG (R.composition masked)
-        R.within maskedHandle (section "A" (["safe"] :: [Pattern String]))
+        R.inMovement maskedHandle (section "A" (["safe"] :: [Pattern String]))
         section "Masked" (R.only 1 2 6 maskedHandle)
         maskedBefore <- tick
         maskedClaims <- readMVar maskedInstalled >>= P.stableG
@@ -169,10 +169,10 @@ main = do
         looping <- installWith loopToken [twoRows] [("Loop",P.at 0 0)] "Loop" ["Beat"] loopFollow
         let loopHandle = R.handle looping 0
             loopComp = R.composition looping
-        R.within loopHandle (R.instrument 1 (s . flip lane snd))
+        R.inMovement loopHandle (R.instrument 1 (s . flip lane snd))
         loopBefore <- tick
         loopClaims <- readMVar (P.installedG loopComp) >>= P.stableG
-        reject (R.within loopHandle (R.loopSection "B"))
+        reject (R.inMovement loopHandle (R.loopSection "B"))
         tick >>= check "invalid loop follow preserves stream" . (==loopBefore)
         readMVar (P.installedG loopComp) >>= P.stableG >>= check "invalid loop follow preserves claims" . (==loopClaims)
         R.hush runtime

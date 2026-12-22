@@ -59,11 +59,11 @@ runTests :: IO ()
 runTests = do
   let source = unlines
         [ "movement \"trio\" \"Trio\" 0 4 fst row raw", "", "setcps 1", "", "-- First section"
-        , "within trio $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
-        , "within trio $", "  section \"B\"", "    [\"bd*2\",\"hh*4\",\"~\"]", ""
-        , "within trio $ instrument 1 $ \\score -> s (lane score ((!! 0) . snd))", ""
-        , "within trio $", "  instrument 2", "    $ \\score -> s (lane score ((!! 1) . snd))", ""
-        , "within trio $ instrument 3 $ \\score -> s (lane score ((!! 2) . snd))", "", "resetCycles" ]
+        , "inMovement trio $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
+        , "inMovement trio $", "  section \"B\"", "    [\"bd*2\",\"hh*4\",\"~\"]", ""
+        , "inMovement trio $ instrument 1 $ \\score -> s (lane score ((!! 0) . snd))", ""
+        , "inMovement trio $", "  instrument 2", "    $ \\score -> s (lane score ((!! 1) . snd))", ""
+        , "inMovement trio $ instrument 3 $ \\score -> s (lane score ((!! 2) . snd))", "", "resetCycles" ]
       parentDecls = unlines ["let fst = Prelude.fst","    row name cells = Right (name,cells)","    raw = map s . snd", ""
         , "compositionPolicy \"Trio\" [\"Beat\",\"Hat\",\"Clap\"] voices defaultPolicyG plainFinishG firstFollowG", ""]
       parent = parentDecls ++ "section \"Trio\" (at 0 trio)"
@@ -74,16 +74,16 @@ runTests = do
     (all (`L.isInfixOf` good) ["scoreCandidate1_row0_1", "scoreCandidate1_row0_2", "scoreCandidate1_voice0_1","scoreCandidate1_voice0_3"] &&
       all (not . (`L.isInfixOf` good)) ["setcps","resetCycles"])
   assert "fresh candidate definitions" ("scoreCandidate2_row0_1" `L.isInfixOf` either error id (compile 2 parent source))
-  assert "wrong lexical target" (bad parent (source ++ "\nwithin other $ section \"C\" [\"bd\"]\n"))
-  assert "duplicate section" (bad parent (source ++ "\nwithin trio $ section \"B\" [\"bd\"]\n"))
+  assert "wrong lexical target" (bad parent (source ++ "\ninMovement other $ section \"C\" [\"bd\"]\n"))
+  assert "duplicate section" (bad parent (source ++ "\ninMovement trio $ section \"B\" [\"bd\"]\n"))
   assert "missing/duplicate/malformed parent sections" (all (\p -> bad p source)
     [parentDecls, parent++"\n\nsection \"Trio\" (at 0 trio)", parent++"\n\n  section", parentDecls++"section \"Trio\" (at 0 other)"])
   let source2 = unlines
         [ "movement \"other\" \"Other\" 127 4 fst row raw", ""
-        , "within other $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
-        , "within other $ instrument 1 $ \\sc -> s (lane sc ((!! 0) . snd))", ""
-        , "within other $ instrument 2 $ \\sc -> s (lane sc ((!! 1) . snd))", ""
-        , "within other $ instrument 3 $ \\sc -> s (lane sc ((!! 2) . snd))"]
+        , "inMovement other $ section \"A\" [\"bd\",\"hh\",\"cp\"]", ""
+        , "inMovement other $ instrument 1 $ \\sc -> s (lane sc ((!! 0) . snd))", ""
+        , "inMovement other $ instrument 2 $ \\sc -> s (lane sc ((!! 1) . snd))", ""
+        , "inMovement other $ instrument 3 $ \\sc -> s (lane sc ((!! 2) . snd))"]
       firstPlace = "section \"Trio\" (at 0 trio)"
       secondPlace = "section \"Other\" (at 8 other)"
       placements a b = parentDecls ++ a ++ "\n\n" ++ b

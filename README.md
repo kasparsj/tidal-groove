@@ -18,21 +18,21 @@ Open [01-trio.tidal](examples/trio/01-trio.tidal), set the desired tempo
 explicitly in the parent and evaluate each paragraph you want. For example:
 
 ```haskell
-within trio $
+inMovement trio $
   section "B" [Beat "bd", Clap "sn*3", Hat "hh*2"]
 
-within trio $
+inMovement trio $
   instrument 1 $ \score -> s (lane score beat)
 
-within trio $
+inMovement trio $
   instrument 2 $ \score -> s (lane score clap)
 
 d2 silence
 
-within trio $
+inMovement trio $
   section "B" [Beat "bd*3", Clap "sn*2", Hat "hh*4"]
 
-within trio $
+inMovement trio $
   instrument 2 $ \score -> s (lane score clap)
 ```
 
@@ -44,11 +44,11 @@ including native silence, remains independent until an instrument explicitly
 rejoins that lane using the latest score.
 
 ```haskell
-within trio $ loopSection "B"
+inMovement trio $ loopSection "B"
 
-within trio $ returnToScore
+inMovement trio $ returnToScore
 
-within trio $ restoreWritten
+inMovement trio $ restoreWritten
 
 showAnchorsG trio
 
@@ -124,6 +124,13 @@ tracks unchanged; a successful replacement invalidates old movement handles.
 
 ## Engine startup and no-output tests
 
+For artist boot, set `TIDAL_WORKSPACE_ROOT` to the directory containing the
+sibling repositories. Before creating the stream, BootTidal runs [Boot.ghci](Boot.ghci).
+GHCi loads `Runtime` and `ScoreLoader` and resolves their imports. After the stream
+and shared scripts are ready, [ScoreRuntime.ghci](ScoreRuntime.ghci) binds the
+score commands to that stream. Use `inMovement` for score edits. Tidal’s
+`within (0, 0.5) (fast 2)` remains available for pattern transformations.
+
 Use GHC 9.6.7 with Tidal 1.10.3 and tidal-core 1.10.2 available to GHC. The
 following bootstrap shows the generic startup without an artwork or audio
 targets (from this repository's directory):
@@ -132,8 +139,7 @@ targets (from this repository's directory):
 :set -XOverloadedStrings
 :load Runtime.hs ScoreLoader.hs
 :module Prelude
-import Sound.Tidal.Context hiding (within)
-import Variation
+import Sound.Tidal.Context
 tidal <- startStream defaultConfig{cCtrlListen=False,cEnableLink=False,cVerbose=False} []
 :script ScoreRuntime.ghci
 :cmd openScore "examples/trio"

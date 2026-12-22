@@ -1,11 +1,12 @@
 -- Generic startup vocabulary. Boot supplies the native Tidal stream.
 :set -XPatternSynonyms -XNoMonomorphismRestriction -XFlexibleContexts
+import Variation
 import qualified Runtime
 import qualified ScoreLoader as Loader
 import qualified Performance as P
 import qualified Arrangement as A
 import Groove (Phrase(..),lane)
-import Runtime (within, instrument, at, stagger, only, loopSection, returnToScore, restoreWritten, showAnchorsG, defaultPolicyG, plainFinishG, firstFollowG)
+import Runtime (inMovement, instrument, at, stagger, only, loopSection, returnToScore, restoreWritten, showAnchorsG, defaultPolicyG, plainFinishG, firstFollowG)
 grooveRuntime <- Runtime.newRuntime tidal
 scoreLoader <- Loader.newLoader
 :{

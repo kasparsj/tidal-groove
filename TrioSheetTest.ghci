@@ -1,8 +1,7 @@
 :set -XOverloadedStrings
 :load Runtime.hs ScoreLoader.hs
 :module Prelude
-import Sound.Tidal.Context hiding (within)
-import Variation
+import Sound.Tidal.Context
 import qualified Data.Map.Strict as M
 import qualified Control.Concurrent as CC
 import Control.Exception (try,SomeException)
@@ -53,11 +52,11 @@ a <- fixtureWithParent "a" (parent++"\n\nlet soundForB = (pure \"bd\" :: Pattern
 badType <- fixture "bad-type" (replace "Beat \"bd\"" "UnknownCell \"bd\"" child)
 badValue <- fixture "bad-value" (replace "Beat \"bd\"" "Beat (error \"bad B pattern\")" child)
 let parentB = replace "[beat row," "[otherBeat row," (replace "beat :: Pattern String" "otherBeat :: Pattern String" parent)
-let staleHandleChild = replaceAll "within trio $" "within soundForB $" (replace "movement \"trio\"" "movement \"soundForB\"" (replace "s (lane score beat)" "s soundForB" child))
+let staleHandleChild = replaceAll "inMovement trio $" "inMovement soundForB $" (replace "movement \"trio\"" "movement \"soundForB\"" (replace "s (lane score beat)" "s soundForB" child))
 staleFree <- fixtureWithParent "stale-free" (replace "(at 0 trio)" "(at 0 soundForB)" parentB) staleHandleChild
 let childB = replace "s (lane score beat)" "let beat = otherBeat in s (lane score beat)" (replace "Beat \"bd\"" "Beat \"bd*4\"" child)
 b <- fixtureWithParent "b" (parentB++"\n\nlet committed = (pure \"bd\" :: Pattern String)\n") (replace "s (lane score hat)" "s committed" childB)
-badHandle <- fixtureWithParent "bad-handle" (replace "(at 0 trio)" "(at 0 case)" parent) (replaceAll "within trio $" "within case $" (replace "movement \"trio\"" "movement \"case\"" child))
+badHandle <- fixtureWithParent "bad-handle" (replace "(at 0 trio)" "(at 0 case)" parent) (replaceAll "inMovement trio $" "inMovement case $" (replace "movement \"trio\"" "movement \"case\"" child))
 badKeyword <- fixtureWithParent "bad-keyword" (parent++"\n\nlet case = 1\n") child
 badPure <- fixtureWithParent "bad-pure" (parent++"\n\nlet pure = 1\n") child
 badSemicolon <- fixtureWithParent "bad-semicolon" (parent++"\n\nlet stagedDecl = (); d2 = True\n") child
@@ -70,7 +69,7 @@ badPlacement <- fixtureWithParent "bad-placement" (replace "(at 0 trio)" "(at tr
 assert "passive load leaves native track only" . (==["2"]) . M.keys =<< tracks
 assert "passive load skips native/manual paragraphs" . not =<< readIORef transportRan
 let oldHandle = trio
-let oldEdit = within oldHandle $ section "A" [Beat "bd*2", Clap "cp", Hat "hh"]
+let oldEdit = inMovement oldHandle $ section "A" [Beat "bd*2", Clap "cp", Hat "hh"]
 let rejectCandidate dir = do { result <- try (openScore dir) :: IO (Either SomeException String); assert ("invalid public candidate rejected: "++dir) (isLeft result) }
 mapM_ rejectCandidate [badHandle,badKeyword,badPure,badSemicolon,badAs,badInfix,badMultiSig,badPlacement]
 d2 silence
@@ -89,7 +88,7 @@ putStrLn "EXPECTED rejected candidate: bad B pattern"
 putStrLn "END rejected candidate: bad B pattern"
 assert "failed loads preserve native track only" . (==["2"]) . M.keys =<< tracks
 oldEdit
-within trio $ instrument 1 $ \score -> s (lane score beat)
+inMovement trio $ instrument 1 $ \score -> s (lane score beat)
 hits 0 "1" >>= assert "A still editable after failed B type and validation" . (==2)
 hits 0 "2" >>= assert "native silence preserved" . (==0)
 
@@ -97,7 +96,7 @@ hits 0 "2" >>= assert "native silence preserved" . (==0)
 putStrLn "EXPECTED rejected candidate: Hush before opening another score"
 :cmd openScore b
 putStrLn "END rejected candidate: Hush before opening another score"
-within trio $ section "A" [Beat "bd*3", Clap "cp", Hat "hh"]
+inMovement trio $ section "A" [Beat "bd*3", Clap "cp", Hat "hh"]
 hits 0 "1" >>= assert "A active despite rejected replacement" . (==3)
 hush
 d2 silence
@@ -107,11 +106,11 @@ stale <- try oldEdit :: IO (Either SomeException ())
 assert "old generation cannot edit B" (isLeft stale)
 section "Trio" (at 0 trio)
 hits 0 "1" >>= assert "B authored instrument with a lexical binder named like a stale field" . (==4)
-within trio $ instrument 3 $ \score -> s committed
+inMovement trio $ instrument 3 $ \score -> s committed
 hits 0 "3" >>= assert "artist committed name cannot collide with generated commit result" . (==1)
 d2 silence
 section "Trio" (at 0 trio)
-within trio $ instrument 2 $ \score -> s (lane score clap)
+inMovement trio $ instrument 2 $ \score -> s (lane score clap)
 hits 0 "2" >>= assert "explicit rejoin follows B" . (==1)
 showAnchorsG trio
 seekCycle 0

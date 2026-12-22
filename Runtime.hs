@@ -2,7 +2,7 @@
 module Runtime
   ( Runtime, CandidateToken, Committed, Handle, Placement, SectionAction
   , newRuntime, stopRuntime, beginCandidate, activate, handle
-  , within, section, instrument, at, stagger, only
+  , inMovement, section, instrument, at, stagger, only
   , loopSection, returnToScore, restoreWritten, hush
   , defaultPolicyG, plainFinishG, firstFollowG
   , gf, gi, padG, resetG, morphG, sweepG, alignG, spinG, accentsG, improvG
@@ -10,7 +10,7 @@ module Runtime
   , composition, committedOf, projection, Projection(..), writtenPatterns, rehearsalPatterns, showAnchorsG
   ) where
 
-import Sound.Tidal.Context hiding (mask, within)
+import Sound.Tidal.Context hiding (mask)
 import qualified Performance as P
 import qualified Arrangement as A
 import qualified TimelinePublisher as TP
@@ -242,8 +242,8 @@ handle = Handle
 committedOf :: Handle row cell -> Committed row cell
 committedOf (Handle c _) = c
 
-within :: Handle row cell -> (Handle row cell -> IO ()) -> IO ()
-within h action = action h
+inMovement :: Handle row cell -> (Handle row cell -> IO ()) -> IO ()
+inMovement h action = action h
 
 withHandle :: Runtime -> Handle row cell -> (P.Composition row cell -> Int -> IO ()) -> IO ()
 withHandle runtime (Handle c@(Committed owner generation _ _ _ _ _) key) action =
