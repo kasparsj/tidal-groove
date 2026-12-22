@@ -214,11 +214,11 @@ refreshCapability stream cell = CC.modifyMVar cell $ \(before,epoch) -> do
 data Lease = Lease String String Integer Word64 FileStatus Worker Capability
 
 startPublisher :: Publisher -> Stream -> Stream
-  -> CC.MVar (Maybe (P.InstalledScore a)) -> Int
-  -> (a -> Time -> ValueMap -> PlayMap -> Frame)
+  -> CC.MVar (Maybe (P.InstalledScore a))
+  -> (a -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame)
   -> (a -> (Descriptor,Maybe (Int,Int)))
   -> (Stream -> [Int] -> IO ()) -> IO ()
-startPublisher publisher expected attached installed lanes sampleFrame transport apply =
+startPublisher publisher expected attached installed sampleFrame transport apply =
   CC.modifyMVar_ publisher $ \previous -> do
     unless (P.sameStreamG expected attached &&
             Clock.rAction (sClockRef expected)==Clock.rAction (sClockRef attached) &&
@@ -325,11 +325,11 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
           prev <- newIORef (Nothing,0 :: Integer)
           lastPublished <- newIORef Nothing
           pendingSince <- newIORef Nothing
-          let serialFor score = do
+          let serialFor score current = do
                 name <- P.stableG score
                 (previousName,serial) <- readIORef prev
-                if previousName==Just name then return serial else do
-                  writeIORef prev (Just name,serial+1)
+                if previousName==Just (name,current) then return serial else do
+                  writeIORef prev (Just (name,current),serial+1)
                   return (serial+1)
               generation epoch serial = show (epoch :: Integer) ++ ":" ++ show serial
               withdraw = do
@@ -401,14 +401,15 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                 when (maybe True (\(_,t) -> now-t>=leaseTime) frame) (cleanup ["arrangement.json"])
               publish active = do
                 allowed <- authorized session
-                identityResult <- timeout 250000 (P.identityG expected)
+                identityResult <- timeout 250000 (P.scoreSnapshotG expected)
                 case (identityResult,active) of
-                  (Just current,Just score@(P.InstalledScore ident tracks set)) | allowed && P.activeScoreG lanes current score -> do
-                    serial <- serialFor score
+                  (Just (current,tracks),Just score@(P.InstalledScore installedIdent claimedTracks set)) | allowed && snd current == snd installedIdent -> do
+                    following <- P.followingTracksG claimedTracks tracks
+                    serial <- serialFor score current
                     -- The dispatch owns its own deadline. Never interrupt it
                     -- using the sampling timeout after claiming a command.
                     (_,epoch) <- refreshCapability expected capability
-                    consume epoch serial ident set
+                    consume epoch serial current set
                     (_,sampleEpoch) <- refreshCapability expected capability
                     let gen = generation sampleEpoch serial
                     sampled <- getMonotonicTimeNSec
@@ -416,13 +417,13 @@ startPublisher publisher expected attached installed lanes sampleFrame transport
                       now <- streamGetNow expected
                       vs <- P.readGState expected
                       stamp <- floor . (*1000) <$> getPOSIXTime
-                      raw <- evaluate (force (encode session stamp now gen (sampleFrame set now vs tracks)))
+                      raw <- evaluate (force (encode session stamp now gen (sampleFrame set now vs tracks following)))
                       identity <- P.identityG expected
                       return (raw,identity)
                     stillAllowed <- authorized session
                     (_,liveEpoch) <- refreshCapability expected capability
                     case snapshot of
-                      Just (raw,identity) | identity==ident && stillAllowed ->
+                      Just (raw,identity) | identity==current && stillAllowed ->
                         if liveEpoch==sampleEpoch then do
                           atomicWrite owned framePath raw
                           writeIORef lastPublished (Just (gen,sampled))

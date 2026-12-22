@@ -102,46 +102,27 @@ sameStreamG a b = sPMapMV a == sPMapMV b && sGlobalFMV a == sGlobalFMV b && sSta
 newInstalledG :: IO (CC.MVar (Maybe (InstalledScore a)))
 newInstalledG = CC.newMVar Nothing
 
-installTrackedG :: Stream -> StreamIdentity -> CC.MVar (Maybe (InstalledScore a)) -> a -> IO () -> IO ()
-installTrackedG stream initial installed base play = do
-  current <- identityG stream
-  unless (snd current == snd initial) (fail "Restore the stock global transform with all id before playing the score")
-  CC.modifyMVar_ installed $ \_ -> do
-    streamHush stream
-    streamUnmuteAll stream
-    streamUnsoloAll stream
-    play
-    (ident,tracks) <- scoreSnapshotG stream
-    return (if snd ident == snd initial then Just (InstalledScore ident tracks base) else Nothing)
+-- Native replacement creates a different Pattern even when replacing silence.
+-- Mute and solo alter PlayState but retain the Pattern.
+followingTracksG :: PlayMap -> PlayMap -> IO PlayMap
+followingTracksG owned live = M.traverseMaybeWithKey match owned
+  where match key old = case M.lookup key live of
+          Nothing -> return Nothing
+          Just current -> do
+            a <- stableG (psPattern old)
+            b <- stableG (psPattern current)
+            return (if a==b then Just current else Nothing)
 
-activeScoreG :: Int -> StreamIdentity -> InstalledScore a -> Bool
-activeScoreG lanes current (InstalledScore ident tracks _) =
-  current == ident &&
-  all (\i -> M.member (show i) tracks) [1..lanes] &&
-  all (\p -> not (psMute p || psSolo p)) tracks
-
--- Hush owns every lane. Stage Tidal's history update under the play-map
--- lock so a concurrent raw replacement can never become a trusted score.
-hushTrackedG :: Stream -> StreamIdentity -> CC.MVar (Maybe (InstalledScore a))
-  -> Int -> a -> (Stream -> IO ()) -> IO ()
-hushTrackedG stream initial installed lanes emptySet reset =
+-- Hush clears all streams, including native ones, and discards claims.
+hushTrackedG :: Stream -> CC.MVar (Maybe (InstalledScore a)) -> (Stream -> IO ()) -> IO ()
+hushTrackedG stream installed reset =
   CC.modifyMVarMasked_ installed $ \_ ->
     CC.modifyMVarMasked (sStateMV stream) $ \vs ->
-      CC.modifyMVarMasked (sPMapMV stream) $ \tracks ->
-        CC.withMVar (sGlobalFMV stream) $ \transform -> do
-          let defaults = M.fromList [(show i,PlayState silence False False []) | i <- [1..lanes]]
-          cell <- CC.newMVar (M.union tracks defaults)
-          stateCell <- CC.newMVar vs
-          let staged = stream {sPMapMV = cell, sStateMV = stateCell}
-          streamHush staged
-          streamUnmuteAll staged
-          streamUnsoloAll staged
-          reset staged
-          silent <- CC.readMVar cell
-          controls <- CC.readMVar stateCell
-          ident <- (,) <$> stableG silent <*> stableG transform
-          let stopped = if snd ident == snd initial then Just (InstalledScore ident silent emptySet) else Nothing
-          return (silent,(controls,stopped))
+      CC.modifyMVarMasked (sPMapMV stream) $ \_ -> do
+        cell <- CC.newMVar vs
+        reset (stream {sStateMV = cell})
+        controls <- CC.readMVar cell
+        return (M.empty,(controls,Nothing))
 
 -- Preview neutral resolved events, including delayed notation errors. Hosts
 -- supply the finite arcs and may validate material hidden by a live override.
@@ -149,23 +130,27 @@ validatePatternsG :: [Arc] -> [ControlPattern] -> IO ()
 validatePatternsG arcs patterns =
   deepseq [resolveState M.empty (queryArc p arc) | p <- patterns, arc <- arcs] (return ())
 
--- Commit a complete render of the sparse replacement set without invoking
--- streamReplace (which changes tracking and grows Tidal's history). Keep the
--- existing PlayState settings and attach stock stream track IDs to events.
--- Publisher sampling takes the same outer tracker lock.
+-- A section edit only replaces current followers. An instrument explicitly
+-- claims its lane. Journey startup claims followers and unused lanes.
+data ClaimG = FollowG | ClaimG Int | StartG
+
 rewriteTrackedG :: Stream -> CC.MVar (Maybe (InstalledScore a)) -> Int
-  -> Maybe (StreamIdentity,a) -> (a -> [ControlPattern]) -> (a -> IO ())
+  -> (StreamIdentity,a) -> ClaimG -> (a -> [ControlPattern]) -> (a -> IO ())
   -> (a -> Either String a) -> (Stream -> IO ()) -> IO ()
-rewriteTrackedG stream installed lanes fresh render validate change reset = mask $ \restore ->
+rewriteTrackedG stream installed lanes (initial,base) claim render validate change reset = mask $ \restore ->
   CC.modifyMVarMasked_ installed $ \active -> do
     (expected,previousTracks) <- scoreSnapshotG stream
-    previous <- case (active,fresh) of
-      (Just score@(InstalledScore _ _ edits),_) | activeScoreG lanes expected score -> pure edits
-      (Nothing,Just (initial,base)) | expected == initial && M.null previousTracks -> pure base
-      _ -> fail "Untracked stream. Restore all id if needed, then hush to clear every track or restart the score."
+    unless (snd expected == snd initial) (fail "Restore the stock global transform with all id before editing the score")
+    let (owned,previous) = case active of
+          Just (InstalledScore _ tracks edits) -> (tracks,edits)
+          Nothing -> (M.empty,base)
+    following <- followingTracksG owned previousTracks
+    let claimed i = M.member (show i) following || case claim of
+          FollowG -> False
+          ClaimG j -> i==j
+          StartG -> M.notMember (show i) previousTracks
     next <- either fail pure (change previous)
     let patterns = render next
-    -- Do the expensive preparation without either scheduler lock.
     restore $ do
       validate next
       unless (length patterns == lanes) (fail "Invalid tracked lane count")
@@ -173,8 +158,11 @@ rewriteTrackedG stream installed lanes fresh render validate change reset = mask
     let update i p = M.alter (Just . replace) (show i)
           where replace old = (maybe (PlayState silence False False []) id old)
                   { psPattern = p # pS "_id_" (pure (show i)) }
-        newTracks = L.foldl' (\m (i,p) -> update i p m) previousTracks (zip [1..lanes] patterns)
+        selected = [(i,p) | (i,p) <- zip [1..lanes] patterns, claimed i]
+        newTracks = L.foldl' (\m (i,p) -> update i p m) previousTracks selected
     prepared <- evaluate newTracks
+    let followers = M.filterWithKey (\key _ -> key `elem` map (show . fst) selected) prepared
+    mapM_ (stableG . psPattern) followers
     CC.modifyMVarMasked (sStateMV stream) $ \vs ->
       CC.modifyMVarMasked (sPMapMV stream) $ \tracks ->
         CC.withMVar (sGlobalFMV stream) $ \transform -> do
@@ -184,7 +172,7 @@ rewriteTrackedG stream installed lanes fresh render validate change reset = mask
           reset (stream {sStateMV = staged})
           newState <- CC.readMVar staged
           ident <- (,) <$> stableG prepared <*> stableG transform
-          return (prepared,(newState,Just (InstalledScore ident prepared next)))
+          return (prepared,(newState,Just (InstalledScore ident followers next)))
 
 -- Match Tidal doTick's lock order. Apply setters to a private state cell
 -- so they never retake the live state lock while the play map is held.
@@ -209,8 +197,11 @@ data TrackFrame = TrackFrame
 
 trackFramesG :: (Time -> State -> Int -> (Int,Int,Bool)) -> [ControlPattern] -> Time -> ValueMap -> PlayMap -> [TrackFrame]
 trackFramesG positions patterns now vs tracks =
-  [ TrackFrame i (steps M.empty p) (steps vs (psPattern (tracks M.! show i))) (positions t state i)
+  [ TrackFrame i (steps M.empty p) (if audible i then maybe [] (steps vs . psPattern) (M.lookup (show i) tracks) else []) (positions t state i)
   | (i,p) <- zip [1..] patterns ]
   where t = sam now
         state = State (Arc t t) vs
         steps values = map fromRational . onsetsG values t
+        audible i = case M.lookup (show i) tracks of
+          Just lane -> if any psSolo tracks then psSolo lane else not (psMute lane)
+          Nothing -> False

@@ -87,11 +87,11 @@ main = do
   assert "no targets" (null (sCxs stream))
   initial <- P.identityG stream
   installed <- P.newInstalledG
-  P.installTrackedG stream initial installed M.empty (P.playG voicePolicy stream (120/60/4) tracks)
+  P.rewriteTrackedG stream installed 8 (initial,M.empty) P.StartG (const tracks) (const (return ())) (const (Right M.empty)) (resetControlsG voicePolicy)
   Just score@(P.InstalledScore _ playMap _) <- readMVar installed
   active <- P.identityG stream
   let frames vs t = P.trackFramesG (A.positions composition) tracks t vs playMap
-  assert "tracked installation" (P.activeScoreG 8 active score &&
+  assert "tracked installation" (M.size playMap == 8 &&
     P.writtenStepsG (head (frames M.empty 2)) == [0,0.5])
   streamSetCycle stream 2
   threadDelay 200000
@@ -103,7 +103,7 @@ main = do
     && controlValuesG voicePolicy 2 (st 2 muted) !! 8 == 0
     && null (P.performedStepsG (frames muted 2 !! 1)))
   stillActive <- P.identityG stream
-  assert "edit keeps installation" (P.activeScoreG 8 stillActive score)
+  assert "edit keeps installation" (stillActive == active)
   resetControlsG voicePolicy stream
   setControlG voicePolicy stream 17 64
   repeated <- readMVar (sStateMV stream)
@@ -133,7 +133,7 @@ main = do
   assert "reset and stop" (events 2 restored 1 == events 2 M.empty 1 && count 8 restored 1 == 0)
   let render edits = [A.mappedLaneWith composition (M.map A.Override (M.mapKeys ((,) 1) edits))
                        (A.scheduled composition) i | i <- [1..8]]
-      rewrite change reset = P.rewriteTrackedG stream installed 8 Nothing render (P.validatePatternsG [Arc 0 8] . M.elems) (Right . change) reset
+      rewrite change reset = P.rewriteTrackedG stream installed 8 (initial,M.empty) P.FollowG render (P.validatePatternsG [Arc 0 8] . M.elems) (Right . change) reset
       apply i p = rewrite (M.insert i p) (const (return ()))
       readInstalled = readMVar (sPMapMV stream)
       played pm vs t i = P.onsetsG vs t (psPattern (pm M.! show i))
@@ -142,7 +142,7 @@ main = do
   editedMap <- readInstalled
   Just editedScore <- readMVar installed
   editedIdentity <- P.identityG stream
-  assert "tracked replacement identity" (P.activeScoreG 8 editedIdentity editedScore)
+  assert "tracked replacement identity" (let P.InstalledScore ident _ _ = editedScore in editedIdentity == ident)
   assert "edits follow individual schedule and protected handover"
     (length (played editedMap M.empty 5 1) == 5 && length (played editedMap M.empty 3 2) == 6
       && original editedMap M.empty 4 1 && original editedMap M.empty 0 1
@@ -175,19 +175,53 @@ main = do
     (and [original fullyRestored restoredControls t i | i <- [1..8], t <- [0..8]]
       && controlValuesG voicePolicy 2 (st 2 restoredControls) !! 8 == 64)
   -- A foreign replacement can arrive while a host is preparing its preview.
-  raced <- try (P.rewriteTrackedG stream installed 8 Nothing render
+  raced <- try (P.rewriteTrackedG stream installed 8 (initial,M.empty) P.FollowG render
     (\_ -> streamReplace stream "1" (s "raw")) Right (const (return ()))) :: IO (Either IOException ())
   assert "commit checks identity again after preview" (invalid raced)
   streamReplace stream "1" (s "raw")
-  staleResult <- try (apply 1 silence) :: IO (Either IOException ())
-  assert "raw replacement rejects tracked edits" (either (const True) (const False) staleResult)
+  apply 1 silence
   rawMap <- readInstalled
-  assert "stale rejection preserves raw replacement"
+  assert "tracked edit preserves native replacement"
     (all (\e -> M.lookup "s" (value e) == Just (VS "raw"))
       (queryArc (psPattern (rawMap M.! "1")) (Arc 5 6)))
-  P.installTrackedG stream initial installed M.empty (P.playG voicePolicy stream (120/60/4) tracks)
-  Just reinstalled <- readMVar installed
-  streamHush stream
-  stale <- P.identityG stream
-  assert "hush invalidates installation" (not (P.activeScoreG 8 stale reinstalled))
+  streamReplace stream "1" silence
+  streamReplace stream "16" (s "native*3")
+  rewrite (M.insert 2 (s "edit*7")) (const (return ()))
+  mixedMap <- readInstalled
+  assert "native silence and track sixteen survive edits"
+    (null (played mixedMap M.empty 5 1) && length (played mixedMap M.empty 5 16)==3)
+  streamMute stream "2"
+  rewrite id (const (return ()))
+  Just (P.InstalledScore _ claims _) <- readMVar installed
+  mutedMap <- readInstalled
+  following <- P.followingTracksG claims mutedMap
+  assert "mute preserves follower ownership and native silence detaches"
+    (M.member "2" following && M.notMember "1" following && psMute (mutedMap M.! "2"))
+  let actualFrames pm = P.trackFramesG (A.positions composition) tracks 3 M.empty pm
+      playedFrame pm i = P.performedStepsG (actualFrames pm !! (i-1))
+  assert "muted follower reports no performed hits" (null (playedFrame mutedMap 2))
+  streamSolo stream "2"
+  soloMap <- readInstalled
+  assert "solo overrides mute, as in Tidal Process"
+    (psMute (soloMap M.! "2") && psSolo (soloMap M.! "2") &&
+      length (playedFrame soloMap 2)==7 && all (null . playedFrame soloMap) [1,3,4,5,6,7,8])
+  streamUnsoloAll stream
+  unsoloMap <- readInstalled
+  assert "unsolo restores mute without detaching follower"
+    (psMute (unsoloMap M.! "2") && null (playedFrame unsoloMap 2))
+  streamUnmuteAll stream
+  unmutedMap <- readInstalled
+  assert "unmute restores the same edited follower" (length (playedFrame unmutedMap 2)==7)
+  streamAll stream (# gain 0.1)
+  globalError <- try (rewrite id (const (return ()))) :: IO (Either IOException ())
+  assert "global transform rejects tracked edit" (invalid globalError)
+  streamAll stream id
+  P.rewriteTrackedG stream installed 8 (initial,M.empty) (P.ClaimG 1) render (const (return ())) (Right . M.delete 1) (const (return ()))
+  rejoined <- readInstalled
+  assert "explicit instrument claim rejoins score and leaves track sixteen"
+    (original rejoined M.empty 5 1 && length (played rejoined M.empty 5 16)==3)
+  P.hushTrackedG stream installed (resetControlsG voicePolicy)
+  emptyMap <- readInstalled
+  cleared <- readMVar installed
+  assert "hush clears ownership and native tracks" (M.null emptyMap && maybe True (const False) cleared)
   putStrLn "PASS independent composition, schedule, XY, protection, controller edit/feedback/reset and stops"

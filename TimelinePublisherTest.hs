@@ -62,12 +62,12 @@ main = do
       initial <- P.identityG stream
       installed <- P.newInstalledG
       gate <- newIORef Nothing
-      let install = P.installTrackedG stream initial installed () (P.installG stream [silence,silence])
-          sample _ now _ _ = gateFrame gate now $ Frame [45,90] False [Row i [(0,3,"Opening"),(3,8,"Middle"),(8,13,"End")] [] [] (0,0,False) "score" | i <- [1,2]]
+      let install = P.rewriteTrackedG stream installed 2 (initial,()) P.StartG (const [silence,silence]) (const (return ())) Right (const (return ()))
+          sample _ now _ _ _ = gateFrame gate now $ Frame [45,90] False [Row i [(0,3,"Opening"),(3,8,"Middle"),(8,13,"End")] [] [] (0,0,False) "score" | i <- [1,2]]
             [("Anchor",0,0)] (replicate 2 [(0,3,0),(3,8,0),(8,13,0)]) descriptor loop
       calls <- newIORef ([] :: [[Int]])
       publisher <- newPublisher
-      let start handle expected actual = startPublisher handle expected actual installed 2 sample (const (descriptor,loop)) (\_ values -> modifyIORef' calls (++[values]))
+      let start handle expected actual = startPublisher handle expected actual installed sample (const (descriptor,loop)) (\_ values -> modifyIORef' calls (++[values]))
       mismatch <- try (start publisher stream other) :: IO (Either IOException ())
       check "mismatched stream rejected" (either (const True) (const False) mismatch)
       baseline <- listThreads
@@ -137,8 +137,14 @@ main = do
           waitFor "expired publication consumed" (not <$> D.doesFileExist slot)
           waitFor "expired publication rejected" ((== "rejected") . last . words <$> readBytes (root </> "command-result"))
           check "new frame did not revive expired linked command" . (==[[45,90]]) =<< readIORef calls
+          streamReplace stream "1" (s "native")
+          waitFor "native takeover advances generation" ((\g -> not (null g) && g/=before) . gen <$> readFrame)
+          send before [0,0]
+          waitFor "stale after native takeover consumed" (not <$> D.doesFileExist slot)
+          check "stale native command had no effect" . (==[[45,90]]) =<< readIORef calls
+          nativeGeneration <- gen <$> readFrame
           install
-          waitFor "generation change" ((\g -> not (null g) && g/=before) . gen <$> readFrame)
+          waitFor "generation change" ((\g -> not (null g) && g/=nativeGeneration) . gen <$> readFrame)
           after <- gen <$> readFrame
           send before [0,0]
           waitFor "stale consumed" (not <$> D.doesFileExist slot)
