@@ -1,0 +1,27 @@
+:set -XOverloadedStrings
+:load Groove.hs
+import Groove
+import Sound.Tidal.Context
+import System.Exit (exitFailure)
+import Data.IORef
+transportRan <- newIORef False
+let row :: String -> [Pattern String] -> Either String (String,[Pattern String]); row name xs = Right (name,xs)
+:{
+let source = unlines
+      ["-- A", "section \"A\" [\"bd\",\"hh\",\"cp\"]", "",
+       "-- B", "section \"B\"", "  [\"bd*2\",\"hh*4\",\"~\"]", "",
+       "instrument 1 $ \\sc -> s (lane sc ((!! 0) . snd))", "",
+       "instrument 2", "  $ \\sc -> s (lane sc ((!! 1) . snd))", "",
+       "instrument 3 $ \\sc -> s (lane sc ((!! 2) . snd))", "",
+       "writeIORef transportRan True"]
+:}
+:cmd authoredScoreG ["A","B"] 3 4 "row" ("score","voices") source
+:{
+do
+  ran <- readIORef transportRan
+  if not ran && (let Phrase width rows = score in width == 4 && map fst rows == ["A","B"])
+      && length voices == 3 && length (queryArc (head voices score) (Arc 0 8)) == 12
+    then putStrLn "PASS passive section-first sheet: two sections, three instruments"
+    else exitFailure
+:}
+:quit

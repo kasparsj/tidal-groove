@@ -3,6 +3,7 @@ module Performance where
 
 import Sound.Tidal.Context hiding (mask)
 import Variation
+import Groove (Phrase(..), replaceRow)
 import ControlBridge (openBridgeG)
 import qualified Control.Concurrent as CC
 import Control.Exception (evaluate, mask)
@@ -173,6 +174,148 @@ rewriteTrackedG stream installed lanes (initial,base) claim render validate chan
           newState <- CC.readMVar staged
           ident <- (,) <$> stableG prepared <*> stableG transform
           return (prepared,(newState,Just (InstalledScore ident followers next)))
+
+-- A score may have any number of named sections and independent instruments.
+-- The host describes its row vocabulary and preview placements, and can supply
+-- its own arrangement renderer for a scheduled performance.
+data ScoreSpec row cell = ScoreSpec
+  { sectionNameG :: row -> String
+  , parseSectionG :: String -> [cell] -> Either String row
+  , rawPatternsG :: row -> [ControlPattern]
+  , previewOffsetsG :: [Time]
+  }
+
+data SetG row = SetG
+  { standaloneG :: !Bool
+  , partsG :: !(M.Map Int (Phrase row -> ControlPattern))
+  , scoreG :: !(Phrase row)
+  , loopG :: !(Maybe Int)
+  }
+
+writtenSetG :: Phrase row -> Bool -> SetG row
+writtenSetG score standalone = SetG standalone M.empty score Nothing
+
+effectiveVoices :: [Phrase row -> ControlPattern] -> SetG row -> [Phrase row -> ControlPattern]
+effectiveVoices voices set = zipWith (\i voice -> M.findWithDefault voice i (partsG set)) [1..] voices
+
+-- The basic renderer repeats the complete phrase, or loops the chosen section
+-- while still passing the complete score to each instrument.
+renderPhrase :: [Phrase row -> ControlPattern] -> SetG row -> [ControlPattern]
+renderPhrase voices set = zipWith (\i p -> applyLoop p # orbit (pure i)) [0..] patterns
+  where
+    patterns = map ($ scoreG set) (effectiveVoices voices set)
+    Phrase width _ = scoreG set
+    applyLoop p = case loopG set of
+      Nothing -> p
+      Just i -> timeLoop (pure width) (rotL (fromIntegral i * width) p)
+
+writtenReference :: (SetG row -> [ControlPattern]) -> Phrase row -> SetG row -> [ControlPattern]
+writtenReference render score set =
+  render ((writtenSetG score (standaloneG set)) {loopG = loopG set})
+
+data Composition row cell = Composition
+  { compositionStreamG :: Stream
+  , installedG :: CC.MVar (Maybe (InstalledScore (SetG row)))
+  , initialIdentityG :: StreamIdentity
+  , scoreSpecG :: ScoreSpec row cell
+  , writtenScoreG :: Phrase row
+  , writtenVoicesG :: [Phrase row -> ControlPattern]
+  , renderScoreG :: SetG row -> [ControlPattern]
+  , resetScoreControlsG :: Stream -> IO ()
+  }
+
+previewArcs :: ScoreSpec row cell -> Phrase row -> [Arc]
+previewArcs spec (Phrase width rows) =
+  [Arc offset (offset + width * fromIntegral (length rows)) | offset <- previewOffsetsG spec]
+
+newComposition :: Stream -> ScoreSpec row cell -> Phrase row
+  -> [Phrase row -> ControlPattern] -> (SetG row -> [ControlPattern])
+  -> (Stream -> IO ()) -> IO (Composition row cell)
+newComposition stream spec score@(Phrase width rows) voices render reset = do
+  let names = map (sectionNameG spec) rows
+      arcs = previewArcs spec score
+  unless (width > 0 && not (null rows) && not (null voices) && not (null arcs))
+    (fail "Expected positive section width, sections, instruments and preview offsets")
+  unless (length names == length (L.nub names) && all (not . null) names)
+    (fail "Expected distinct nonempty section names")
+  validatePatternsG arcs (concatMap (rawPatternsG spec) rows)
+  validatePatternsG arcs (map ($ score) voices)
+  initial <- identityG stream
+  installed <- newInstalledG
+  return (Composition stream installed initial spec score voices render reset)
+
+rewriteComposition :: Composition row cell -> ClaimG -> (SetG row -> IO ())
+  -> (SetG row -> Either String (SetG row)) -> (Stream -> IO ()) -> IO ()
+rewriteComposition composition claim =
+  rewriteTrackedG (compositionStreamG composition) (installedG composition)
+    (length (writtenVoicesG composition))
+    (initialIdentityG composition, writtenSetG (writtenScoreG composition) True)
+    claim (renderScoreG composition)
+
+sectionIndex :: Composition row cell -> String -> Either String Int
+sectionIndex composition name = maybe (Left ("Unknown section " ++ name)) Right
+  (L.elemIndex name (map (sectionNameG (scoreSpecG composition)) rows))
+  where Phrase _ rows = writtenScoreG composition
+
+section :: Composition row cell -> String -> [cell] -> IO ()
+section composition name cells = do
+  row <- either fail pure (parseSectionG spec name cells)
+  index <- either fail pure (sectionIndex composition name)
+  let update set = do
+        next <- replaceRow (sectionNameG spec) name row (scoreG set)
+        let Phrase _ rows = next
+        deepseq (map (sectionNameG spec) rows) (Right (set {scoreG = next}))
+      validate set = do
+        validatePatternsG (previewArcs spec (scoreG set)) (rawPatternsG spec row)
+        let Phrase width _ = scoreG set
+            start = width * fromIntegral index
+            arcs = [Arc (base+start-1) (base+start+width+1) | base <- previewOffsetsG spec]
+            composed = map ($ scoreG set) (writtenVoicesG composition)
+            edited = map ($ scoreG set) (M.elems (partsG set))
+        -- Validate hidden written voices as well as edited voices before reconnecting.
+        validatePatternsG arcs (composed ++ edited)
+  rewriteComposition composition FollowG validate update (const (return ()))
+  where spec = scoreSpecG composition
+
+instrument :: Composition row cell -> Int -> (Phrase row -> ControlPattern) -> IO ()
+instrument composition i voice = do
+  let count = length (writtenVoicesG composition)
+  unless (i >= 1 && i <= count) (fail ("Choose a voice from 1 to " ++ show count))
+  rewriteComposition composition (ClaimG i)
+    (\set -> validatePatternsG (previewArcs (scoreSpecG composition) (scoreG set)) [voice (scoreG set)])
+    (\set -> Right (set {partsG = M.insert i voice (partsG set)})) (const (return ()))
+
+switchLoop :: Composition row cell -> Maybe Int -> IO ()
+switchLoop composition index = rewriteComposition composition FollowG (const (return ()))
+  (\set -> if standaloneG set then Right (set {loopG = index})
+    else Left "Section loops are available only in standalone mode") (const (return ()))
+
+loopSection :: Composition row cell -> String -> IO ()
+loopSection composition name = either fail (switchLoop composition . Just) (sectionIndex composition name)
+
+returnToScore :: Composition row cell -> IO ()
+returnToScore composition = switchLoop composition Nothing
+
+restoreWritten :: Composition row cell -> IO ()
+restoreWritten composition = rewriteComposition composition FollowG (const (return ()))
+  (Right . writtenSetG (writtenScoreG composition) . standaloneG) (resetScoreControlsG composition)
+
+hush :: Composition row cell -> IO ()
+hush composition = hushTrackedG (compositionStreamG composition) (installedG composition) (resetScoreControlsG composition)
+
+startJourney :: Composition row cell -> Time -> IO ()
+startJourney composition tempo = do
+  rewriteComposition composition StartG (const (return ()))
+    (const (Right (writtenSetG (writtenScoreG composition) False))) (resetScoreControlsG composition)
+  streamSetCPS stream tempo
+  streamSetCycle stream 0
+  where stream = compositionStreamG composition
+
+currentFollow :: Composition row cell -> (Time -> (Int,Int))
+  -> (SetG row -> Time -> (Int,Int)) -> IO (Time -> (Int,Int))
+currentFollow composition fallback follow = do
+  active <- CC.readMVar (installedG composition)
+  return (case active of Just (InstalledScore _ _ set) -> follow set; Nothing -> fallback)
 
 -- Match Tidal doTick's lock order. Apply setters to a private state cell
 -- so they never retake the live state lock while the play map is held.

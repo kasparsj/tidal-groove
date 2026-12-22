@@ -1,5 +1,7 @@
 module Groove where
 import Sound.Tidal.Context
+import qualified Data.List as L
+import Control.Monad (unless)
 
 -- Each field of a row can carry its own payload type.
 data Phrase row = Phrase Time [row]
@@ -20,3 +22,48 @@ setI = streamSetI
 
 controlled :: Pattern Double -> Pattern Int -> ControlPattern -> ControlPattern
 controlled level pitch p = p # gain level # n (fromIntegral <$> pitch)
+
+-- Match the editor's Evaluate Paragraph operation.
+paragraphsG :: [String] -> [[String]]
+paragraphsG [] = []
+paragraphsG rows =
+  let (block, rest) = break (all (`elem` [' ', '\t', '\r'])) rows
+  in (if null block then [] else [block]) ++ paragraphsG (drop 1 rest)
+
+tidalBlocks :: [String] -> [String]
+tidalBlocks = concatMap (\block -> [":{"] ++ block ++ [":}"]) . paragraphsG
+
+assembleScoreG :: Time -> [Either String row] -> [Phrase row -> ControlPattern]
+  -> IO (Phrase row, [Phrase row -> ControlPattern])
+assembleScoreG width sections voices = do
+  rows <- mapM (either fail pure) sections
+  return (Phrase width rows, voices)
+
+-- Generate passive GHCi definitions from a section-first score sheet.
+-- Transport commands, live edits and other paragraphs are left unevaluated.
+-- The caller supplies the typed row parser and names for the resulting bindings.
+authoredScoreG :: [String] -> Int -> Int -> String -> (String,String) -> String -> IO String
+authoredScoreG names count width rowParser (scoreBinding,voiceBinding) source = do
+  unless (not (null names) && L.nub names == names && count > 0 && width > 0)
+    (fail "Expected distinct section names, positive instrument count and section width")
+  let authored = map (dropWhile (L.isPrefixOf "--")) (paragraphsG (lines source))
+      expressions prefix = [(rest,body) | header:body <- authored, Just rest <- [L.stripPrefix prefix header]]
+      sections = expressions "section "
+      instruments = expressions "instrument "
+  sectionDefs <- mapM (parseHeader "section") sections
+  voiceDefs <- mapM (parseHeader "instrument") instruments
+  unless (map fst sectionDefs == names && map fst voiceDefs == [1..count])
+    (fail "Expected named sections and numbered instruments in order")
+  let definitions prefix constructor cells = concat
+        [tidalBlocks (("let " ++ prefix ++ show i ++ " = " ++ constructor arg ++ rest):map ("    " ++) body)
+          | (i,(arg,(rest,body))) <- zip [1 :: Int ..] cells]
+      refs prefix n = "[" ++ L.intercalate "," [prefix++show i | i <- [1..n]] ++ "]"
+  return (unlines (definitions "writtenSection" (\name -> rowParser ++ " " ++ show name) sectionDefs
+                ++ definitions "writtenInstrument" (const "id") voiceDefs
+                ++ ["(" ++ scoreBinding ++ "," ++ voiceBinding ++ ") <- assembleScoreG "
+                    ++ show width ++ " " ++ refs "writtenSection" (length names) ++ " " ++ refs "writtenInstrument" count]))
+  where
+    parseHeader :: Read a => String -> (String,[String]) -> IO (a,(String,[String]))
+    parseHeader kind (header,body) = case reads header of
+      [(key,rest)] -> return (key,(rest,body))
+      _ -> fail ("Invalid " ++ kind ++ " header: " ++ header)

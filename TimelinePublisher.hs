@@ -3,10 +3,13 @@
 module TimelinePublisher
   ( Descriptor(..), Frame(..), Row(..), Publisher
   , newPublisher, stopPublisher, startPublisher, seekCycle, localCycle, scheduleSeekIfIdle
+  , compositionFrameG, applyControlsG
   ) where
 
 import Sound.Tidal.Context hiding (array, when, mask)
 import qualified Performance as P
+import Variation (VoicePolicy, xy, liveMove, resetControlsG)
+import qualified Data.Map.Strict as M
 import qualified Control.Concurrent as CC
 import Control.DeepSeq (force)
 import Control.Exception (evaluate, finally, fromException, bracketOnError, onException, try, SomeException, mask, mask_, AsyncException(ThreadKilled), SomeAsyncException, catch, throwIO)
@@ -41,6 +44,34 @@ data Descriptor = Descriptor String Int Bool [String] [String]
   deriving (Eq, Show)
 data Row = Row Int [(Int,Int,String)] [Double] [Double] (Int,Int,Bool) String
 data Frame = Frame [Int] Bool [Row] [(String,Int,Int)] [[(Int,Int,Int)]] Descriptor (Maybe (Int,Int))
+
+-- Sample shared feedback and ownership from the publisher's coherent snapshot.
+-- Only the musical scheduling, windows, positions and written reference
+-- patterns come from the composition.
+compositionFrameG :: VoicePolicy -> (Time -> (Int,Int))
+  -> (Time -> State -> Int -> (Int,Int,Bool)) -> [ControlPattern]
+  -> (Int -> [(Int,Int,String)]) -> [(String,Int,Int)] -> [[(Int,Int,Int)]]
+  -> (Descriptor,Maybe (Int,Int)) -> Time -> ValueMap -> PlayMap -> PlayMap -> Frame
+compositionFrameG policy follow positions references windows anchors runs (descriptor,loop) now vs tracks following =
+  Frame (P.feedbackG policy follow t state) (xy (liveMove state) /= Nothing)
+    (map row (P.trackFramesG positions references now vs tracks)) anchors runs descriptor loop
+  where
+    t = sam now
+    state = State (Arc t t) vs
+    status i | M.member (show i) following = "score"
+             | M.member (show i) tracks = "native"
+             | otherwise = "off"
+    row r =
+      let i = P.trackNumberG r
+          owner = status i
+          position = if owner == "score" then P.trackPositionG r else (-1,-1,False)
+      in Row i (windows i) (P.writtenStepsG r) (P.performedStepsG r) position owner
+
+applyControlsG :: VoicePolicy -> Stream -> [Int] -> IO ()
+applyControlsG policy stream values = case values of
+  [x,y] -> P.padG stream (pure (fromIntegral x/127)) (pure (fromIntegral y/127))
+  [] -> resetControlsG policy stream
+  _ -> return ()
 
 bounds :: Descriptor -> Maybe (Int,Int) -> Maybe (Int,Int)
 bounds (Descriptor _ len repeating _ _) loop
